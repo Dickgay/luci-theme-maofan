@@ -26,7 +26,7 @@ jobs:
         run: |
           sudo apt-get -qq update
           sudo apt-get -yqq install --no-install-recommends build-essential clang flex bison g++ gawk gettext \
-            libncurses-dev libssl-dev python3-setuptools rsync unzip zstd squashfs-tools
+            libncurses-dev libssl-dev python3-setuptools rsync unzip zstd squashfs-tools qemu-utils
 
       - name: Verify and unpack official ImmortalWrt archives
         working-directory: ${{ runner.temp }}
