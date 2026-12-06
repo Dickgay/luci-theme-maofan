@@ -108,3 +108,43 @@ jobs:
           name: maofan-1.1.0-immortalwrt-25.12.2-x86-64
           path: ${{ runner.temp }}/distribution/*
           if-no-files-found: error
+
+  publish:
+    if: github.repository == 'Dickgay/luci-theme-maofan' && github.ref == 'refs/heads/immortalwrt-25.12-apk'
+    needs: bundle
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: maofan-apk-release-1.1.0-r1
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: v1.1.0-r1-immortalwrt-25.12.2-x86-64
+    steps:
+      - name: Download verified build assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: maofan-1.1.0-immortalwrt-25.12.2-x86-64
+          path: distribution
+
+      - name: Publish APK, public key and checksums
+        working-directory: distribution
+        run: |
+          set -euo pipefail
+          package=luci-maofan-bundle-1.1.0-r1.apk
+          public_key=maofan-1.1.0-r1-apk.pem
+          sha256sum -c SHA256SUMS
+          test -s "$package"
+          test -s "$public_key"
+          if gh release view "$RELEASE_TAG" --json isDraft,assets > "$RUNNER_TEMP/maofan-release.json"; then
+            jq -e --arg package "$package" --arg key "$public_key" '
+              .isDraft == false and
+              ([.assets[].name] | contains([$package, $key, "SHA256SUMS"]))
+            ' "$RUNNER_TEMP/maofan-release.json" >/dev/null
+            echo "Release $RELEASE_TAG is already published with all required assets."
+            exit 0
+          fi
+          gh release create "$RELEASE_TAG" "$package" "$public_key" SHA256SUMS \
+            --target "$GITHUB_SHA" \
+            --title 'MaoFan 1.1.0-r1 APK · ImmortalWrt 25.12.2 x86/64' \
+            --notes '包含 MaoFan 主题、家庭网络仪表盘、流量采集服务和 STUN 工具。安装时先导入本 Release 的 .pem 公钥，再在 LuCI 的「系统 → 软件包」上传 .apk。完整步骤见[仓库首页](https://github.com/Dickgay/luci-theme-maofan)。'
