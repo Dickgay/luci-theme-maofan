@@ -26,7 +26,7 @@ jobs:
         run: |
           sudo apt-get -qq update
           sudo apt-get -yqq install --no-install-recommends build-essential clang flex bison g++ gawk gettext \
-            libncurses-dev libssl-dev python3-setuptools rsync unzip zstd squashfs-tools qemu-utils
+            libncurses-dev libssl-dev python3-setuptools rsync unzip zstd squashfs-tools
 
       - name: Verify and unpack official ImmortalWrt archives
         working-directory: ${{ runner.temp }}
@@ -62,7 +62,9 @@ jobs:
           set -euo pipefail
           cd "$IMAGEBUILDER"
           cp ../distribution/*.apk packages/
-          make image PROFILE=generic PACKAGES='luci nlbwmon luci-maofan-bundle' ROOTFS_FILESYSTEM=squashfs
+          make image PROFILE=generic PACKAGES='luci nlbwmon luci-maofan-bundle' ROOTFS_FILESYSTEM=squashfs \
+            CONFIG_GRUB_IMAGES= CONFIG_ISO_IMAGES= CONFIG_QCOW2_IMAGES= CONFIG_VDI_IMAGES= \
+            CONFIG_VMDK_IMAGES= CONFIG_VHDX_IMAGES= CONFIG_TARGET_ROOTFS_EXT4FS=
           manifest=$(find bin/targets/x86/64 -name '*.manifest' -print -quit)
           grep -Ex 'luci-maofan-bundle - 1\.1\.0-r1' "$manifest"
           grep -E '^nlbwmon - ' "$manifest"
