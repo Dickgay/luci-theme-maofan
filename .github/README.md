@@ -2,7 +2,7 @@
 
 本仓库 Fork 自 [huladabang/luci-theme-maofan](https://github.com/huladabang/luci-theme-maofan)，专门为 ImmortalWrt 打包原生 APK。一个 `luci-maofan-bundle` 包包含 MaoFan 主题、家庭网络仪表盘、流量采集服务和 STUN 工具。
 
-当前构建目标为 **ImmortalWrt 25.12.2 · x86/64**。其他固件或架构请先确认兼容性。项目功能和界面预览见 [上游文档](../README.md)。
+构建目标为 **ImmortalWrt 正式版 · x86/64**，具体兼容版本以 Release 标签为准。GitHub Actions 每 6 小时检查上游正式版，并为最新正式版 ImmortalWrt 编译、签名和验证 APK。项目功能和界面预览见 [上游文档](../README.md)。
 
 ## 安装
 

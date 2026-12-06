@@ -1,0 +1,189 @@
+name: Sync upstream and build signed MaoFan APK
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      verify_build:
+        description: Rebuild and test the current version without publishing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: maofan-upstream-release
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    if: github.repository == 'Dickgay/luci-theme-maofan' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+      firmware: ${{ steps.release.outputs.firmware }}
+      release: ${{ steps.release.outputs.release }}
+      key: ${{ steps.release.outputs.key }}
+      package: ${{ steps.release.outputs.package }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Sync the upstream main branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main --jq .message
+      - name: Check for an unpublished stable version
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFY_BUILD: ${{ inputs.verify_build }}
+        run: bash packaging/immortalwrt/resolve-release.sh
+
+  bundle:
+    needs: discover
+    if: needs.discover.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      FIRMWARE: ${{ needs.discover.outputs.firmware }}
+      PACKAGE_VERSION: ${{ needs.discover.outputs.version }}
+      PUBLIC_KEY: ${{ needs.discover.outputs.key }}
+    steps:
+      - name: Check out the build recipe
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check out the exact upstream release
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: huladabang/luci-theme-maofan
+          ref: refs/tags/${{ needs.discover.outputs.tag }}
+          path: upstream-source
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -yqq install --no-install-recommends build-essential clang flex bison g++ gawk gettext \
+            libncurses-dev libssl-dev python3-setuptools rsync unzip zstd squashfs-tools
+
+      - name: Verify and unpack official ImmortalWrt archives
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          bash "$GITHUB_WORKSPACE/packaging/immortalwrt/official-archives.sh" "$FIRMWARE" sdk imagebuilder > archives.env
+          sed -E 's/^sdk=/SDK=/; s/^imagebuilder=/IMAGEBUILDER=/' archives.env >> "$GITHUB_ENV"
+
+      - name: Build the single native APK
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/$SDK"
+          bash packaging/immortalwrt/stage-bundle.sh "$sdk" "$GITHUB_WORKSPACE/upstream-source" "${PACKAGE_VERSION%-r1}"
+          cd "$sdk"
+          printf 'CONFIG_PACKAGE_luci-maofan-bundle=m\n' >> .config
+          make defconfig
+          make -j2 package/luci-maofan-bundle/compile CONFIG_PACKAGE_luci-maofan-bundle=m V=s
+          mapfile -t packages < <(find bin/packages -type f -name 'luci-maofan-bundle-*.apk')
+          test "${#packages[@]}" -eq 1
+          mkdir "$RUNNER_TEMP/distribution"
+          cp "${packages[0]}" "$RUNNER_TEMP/distribution/"
+
+      - name: Sign and verify the native APK
+        run: |
+          set -euo pipefail
+          apk_bin="$RUNNER_TEMP/$SDK/staging_dir/host/bin/apk"
+          distribution="$RUNNER_TEMP/distribution"
+          cd "$distribution"
+          key_work=$(mktemp -d "$RUNNER_TEMP/maofan-signing.XXXXXX")
+          trap 'rm -rf "$key_work"' EXIT
+          umask 077
+          mkdir "$key_work/keys"
+          public_key="$PUBLIC_KEY"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$key_work/private.pem"
+          openssl pkey -in "$key_work/private.pem" -pubout -out "$key_work/keys/$public_key"
+          "$apk_bin" --allow-untrusted adbsign --reset-signatures --sign-key "$key_work/private.pem" ./*.apk
+          "$apk_bin" --keys-dir "$key_work/keys" verify ./*.apk
+          install -m644 "$key_work/keys/$public_key" "$public_key"
+          sha256sum ./*.apk "$public_key" > SHA256SUMS
+
+      - name: Build an EFI image with ImageBuilder and verify installed files
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          cd "$IMAGEBUILDER"
+          cp ../distribution/*.apk packages/
+          install -m644 ../distribution/*.pem keys/
+          # ImageBuilder clears make overrides before building the target images.
+          sed -Ei '/^CONFIG_(GRUB_IMAGES|ISO_IMAGES|QCOW2_IMAGES|VDI_IMAGES|VMDK_IMAGES|VHDX_IMAGES|TARGET_ROOTFS_EXT4FS|TARGET_ROOTFS_TARGZ)=/d' .config
+          make image PROFILE=generic PACKAGES='luci nlbwmon luci-maofan-bundle' ROOTFS_FILESYSTEM=squashfs
+          manifest=$(find bin/targets/x86/64 -name '*.manifest' -print -quit)
+          grep -Fx "luci-maofan-bundle - $PACKAGE_VERSION" "$manifest"
+          grep -E '^nlbwmon - ' "$manifest"
+          image=$(find bin/targets/x86/64 -name '*-squashfs-combined-efi.img.gz' -print -quit)
+          test -s "$image"
+          gzip -dc "$image" > "$RUNNER_TEMP/test-efi.img"
+          offset=$(python3 "$GITHUB_WORKSPACE/packaging/immortalwrt/squashfs-offset.py" "$RUNNER_TEMP/test-efi.img")
+          root="$RUNNER_TEMP/test-rootfs"
+          sudo unsquashfs -quiet -strict-errors -no-progress -offset "$offset" -dest "$root" "$RUNNER_TEMP/test-efi.img"
+          test -f "$root/www/luci-static/maofan/theme.js"
+          test -f "$root/www/luci-static/resources/maofan/dashboard.js"
+          test -f "$root/usr/share/ucode/luci/template/themes/maofan/header.ut"
+          test -x "$root/usr/libexec/rpcd/maofan"
+          test -f "$root/usr/share/maofan/collector.uc"
+          test -f "$root/etc/config/maofan"
+          test "$(readlink "$root/etc/rc.d/S95maofan-collector")" = ../init.d/maofan-collector
+          test -f "$root/etc/uci-defaults/30-luci-theme-maofan"
+          sudo chroot "$root" /usr/libexec/maofan-stun -V
+
+      - name: Upload the ImageBuilder-ready APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verified-maofan-apk
+          path: ${{ runner.temp }}/distribution/*
+          if-no-files-found: error
+
+  publish:
+    needs: [discover, bundle]
+    if: github.repository == 'Dickgay/luci-theme-maofan' && !inputs.verify_build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ needs.discover.outputs.release }}
+      APK: ${{ needs.discover.outputs.package }}
+      PUBLIC_KEY: ${{ needs.discover.outputs.key }}
+      UPSTREAM_TAG: ${{ needs.discover.outputs.tag }}
+      FIRMWARE: ${{ needs.discover.outputs.firmware }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verified-maofan-apk
+          path: distribution
+      - name: Publish verified APK, public key and checksums
+        working-directory: distribution
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          if gh release view "$RELEASE_TAG" --json isDraft > "$RUNNER_TEMP/release.json"; then
+            if jq -e '.isDraft == false' "$RUNNER_TEMP/release.json" >/dev/null; then
+              exit 0
+            fi
+            gh release upload "$RELEASE_TAG" "$APK" "$PUBLIC_KEY" SHA256SUMS --clobber
+          else
+            gh release create "$RELEASE_TAG" "$APK" "$PUBLIC_KEY" SHA256SUMS \
+              --draft --target "$GITHUB_SHA" \
+              --title "MaoFan $UPSTREAM_TAG APK · ImmortalWrt $FIRMWARE x86/64" \
+              --notes "基于 [MaoFan $UPSTREAM_TAG](https://github.com/huladabang/luci-theme-maofan/releases/tag/$UPSTREAM_TAG)。请在 LuCI 网页导入本 Release 的 .pem 公钥，再通过「系统 → 软件包」上传 .apk。完整步骤见仓库首页。"
+          fi
+          gh release view "$RELEASE_TAG" --json isDraft,assets | jq -e --arg apk "$APK" --arg key "$PUBLIC_KEY" '
+            .isDraft and ([.assets[].name] | sort) == (["SHA256SUMS", $apk, $key] | sort)
+          ' >/dev/null
+          gh release edit "$RELEASE_TAG" --draft=false --latest
