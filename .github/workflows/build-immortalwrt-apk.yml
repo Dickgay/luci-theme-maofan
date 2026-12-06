@@ -62,9 +62,10 @@ jobs:
           set -euo pipefail
           cd "$IMAGEBUILDER"
           cp ../distribution/*.apk packages/
-          make image PROFILE=generic PACKAGES='luci nlbwmon luci-maofan-bundle' ROOTFS_FILESYSTEM=squashfs \
-            CONFIG_GRUB_IMAGES= CONFIG_ISO_IMAGES= CONFIG_QCOW2_IMAGES= CONFIG_VDI_IMAGES= \
-            CONFIG_VMDK_IMAGES= CONFIG_VHDX_IMAGES= CONFIG_TARGET_ROOTFS_EXT4FS=
+          # ImageBuilder clears make overrides before building the target images.
+          sed -Ei '/^CONFIG_(GRUB_IMAGES|ISO_IMAGES|QCOW2_IMAGES|VDI_IMAGES|VMDK_IMAGES|VHDX_IMAGES|TARGET_ROOTFS_EXT4FS|TARGET_ROOTFS_TARGZ)=/d' .config
+          make image PROFILE=generic PACKAGES='luci nlbwmon luci-maofan-bundle' ROOTFS_FILESYSTEM=squashfs
+          set -x
           manifest=$(find bin/targets/x86/64 -name '*.manifest' -print -quit)
           grep -Ex 'luci-maofan-bundle - 1\.1\.0-r1' "$manifest"
           grep -E '^nlbwmon - ' "$manifest"
