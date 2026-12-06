@@ -1,0 +1,90 @@
+name: Build MaoFan APK for ImmortalWrt 25.12.2 x86/64
+
+on:
+  push:
+    branches: [immortalwrt-25.12-apk]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      TOOLCHAIN_URL: https://downloads.immortalwrt.org/releases/25.12.2/targets/x86/64
+      SDK: immortalwrt-sdk-25.12.2-x86-64_gcc-14.3.0_musl.Linux-x86_64
+      IMAGEBUILDER: immortalwrt-imagebuilder-25.12.2-x86-64.Linux-x86_64
+    steps:
+      - name: Check out MaoFan
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -yqq install --no-install-recommends build-essential clang flex bison g++ gawk gettext \
+            libncurses-dev libssl-dev python3-setuptools rsync unzip zstd squashfs-tools
+
+      - name: Verify and unpack official ImmortalWrt archives
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 4 --retry-all-errors --connect-timeout 15 --max-time 300 -O "$TOOLCHAIN_URL/$SDK.tar.zst"
+          curl -fsSL --retry 4 --retry-all-errors --connect-timeout 15 --max-time 180 -O "$TOOLCHAIN_URL/$IMAGEBUILDER.tar.zst"
+          printf '%s  %s\n' \
+            4d4631f134c2f27215a91aa7ef5bf9a01ea96c2450d3b8a5c38048c32462ac60 "$SDK.tar.zst" \
+            b9b290f5ef60a22bccd5bdca9c1e7523b8fc84e60462afbf550e20db94acf2c6 "$IMAGEBUILDER.tar.zst" | sha256sum -c -
+          tar --zstd -xf "$SDK.tar.zst"
+          tar --zstd -xf "$IMAGEBUILDER.tar.zst"
+
+      - name: Build the single native APK
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/$SDK"
+          bash packaging/immortalwrt/stage-bundle.sh "$sdk"
+          cd "$sdk"
+          printf 'CONFIG_PACKAGE_luci-maofan-bundle=m\n' >> .config
+          make defconfig
+          make -j2 package/luci-maofan-bundle/compile CONFIG_PACKAGE_luci-maofan-bundle=m V=s
+          mapfile -t packages < <(find bin/packages -type f -name 'luci-maofan-bundle-*.apk')
+          test "${#packages[@]}" -eq 1
+          mkdir "$RUNNER_TEMP/distribution"
+          cp "${packages[0]}" "$RUNNER_TEMP/distribution/"
+          cd "$RUNNER_TEMP/distribution"
+          sha256sum ./*.apk > SHA256SUMS
+
+      - name: Build an EFI image with ImageBuilder and verify installed files
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          cd "$IMAGEBUILDER"
+          cp ../distribution/*.apk packages/
+          make image PROFILE=generic PACKAGES='luci nlbwmon luci-maofan-bundle' ROOTFS_FILESYSTEM=squashfs
+          manifest=$(find bin/targets/x86/64 -name '*.manifest' -print -quit)
+          grep -Ex 'luci-maofan-bundle - 1\.1\.0-r1' "$manifest"
+          grep -E '^nlbwmon - ' "$manifest"
+          image=$(find bin/targets/x86/64 -name '*-squashfs-combined-efi.img.gz' -print -quit)
+          test -s "$image"
+          gzip -dc "$image" > "$RUNNER_TEMP/test-efi.img"
+          offset=$(python3 "$GITHUB_WORKSPACE/packaging/immortalwrt/squashfs-offset.py" "$RUNNER_TEMP/test-efi.img")
+          root="$RUNNER_TEMP/test-rootfs"
+          sudo unsquashfs -quiet -strict-errors -no-progress -offset "$offset" -dest "$root" "$RUNNER_TEMP/test-efi.img"
+          test -f "$root/www/luci-static/maofan/theme.js"
+          test -f "$root/www/luci-static/resources/maofan/dashboard.js"
+          test -f "$root/usr/share/ucode/luci/template/themes/maofan/header.ut"
+          test -x "$root/usr/libexec/rpcd/maofan"
+          test -f "$root/usr/share/maofan/collector.uc"
+          test -f "$root/etc/config/maofan"
+          test "$(readlink "$root/etc/rc.d/S95maofan-collector")" = ../init.d/maofan-collector
+          test -f "$root/etc/uci-defaults/30-luci-theme-maofan"
+          sudo chroot "$root" /usr/libexec/maofan-stun -V
+
+      - name: Upload the ImageBuilder-ready APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: maofan-1.1.0-immortalwrt-25.12.2-x86-64
+          path: ${{ runner.temp }}/distribution/*
+          if-no-files-found: error
