@@ -2,6 +2,9 @@
 import * as fs from 'fs';
 import { connect } from 'ubus';
 import { cursor } from 'uci';
+import { discover_wans, strip_vlan } from './wan.uc';
+import { query_wireless } from './wifi.uc';
+import { canon_ip } from './iputil.uc';
 
 const HISTORY_PATH = '/tmp/maofan-history.json';
 const bus = connect();
@@ -65,22 +68,34 @@ let now = time();
 let board = call('system', 'board');
 let info = call('system', 'info');
 
-let iface = cfg.get('maofan', 'main', 'wan') ?? 'wan';
-if (!match(iface, /^[A-Za-z0-9_]{1,32}$/))
-	iface = 'wan';
-
-let wan = call('network.interface.' + iface, 'status');
-let wan6 = call('network.interface.' + iface + '6', 'status');
-let dev = wan.l3_device;
-let lan = call('network.interface.lan', 'status');
+let wan_info = discover_wans(cfg, call);
+let primary = wan_info.primary;
+let iface = primary?.name ?? 'wan';
+let dev = primary?.device ?? null;
+let lan = wan_info.by_name['lan'] ?? call('network.interface.lan', 'status');
 
 let counters = null;
-if (type(dev) == 'string' && match(dev, /^[A-Za-z0-9_.:-]{1,32}$/)) {
-	counters = {
-		rx: num('/sys/class/net/' + dev + '/statistics/rx_bytes'),
-		tx: num('/sys/class/net/' + dev + '/statistics/tx_bytes')
-	};
+let wan_counters = {};
+let seen_cdev = {};
+let sum_rx = 0, sum_tx = 0, have_counters = false;
+for (let w in wan_info.wans) {
+	let wdev = w.device;
+	if (w.up && type(wdev) == 'string' && match(wdev, /^[A-Za-z0-9_.:-]{1,32}$/)) {
+		let rx = num('/sys/class/net/' + wdev + '/statistics/rx_bytes');
+		let tx = num('/sys/class/net/' + wdev + '/statistics/tx_bytes');
+		if (rx != null && tx != null) {
+			wan_counters[w.name] = { rx: rx, tx: tx };
+			if (!seen_cdev[wdev]) {
+				seen_cdev[wdev] = true;
+				sum_rx += rx;
+				sum_tx += tx;
+				have_counters = true;
+			}
+		}
+	}
 }
+if (have_counters)
+	counters = { rx: sum_rx, tx: sum_tx };
 
 let proc_stat = split(trim(fs.readfile('/proc/stat') ?? ''), '\n');
 let cpu_line = proc_stat[0] ?? '';
@@ -196,13 +211,22 @@ for (let line in split(command('ip neigh show 2>/dev/null'), '\n')) {
 	}
 }
 
-// Load custom device names & icons from /etc/config/maofan
+// Load custom device names, icons & access overrides from /etc/config/maofan
 let custom_devices = {};
+function format_custom_access(val) {
+	if (val == 'wired') return '有线';
+	if (val == 'wifi') return 'Wi-Fi';
+	if (val == '2.4g') return 'Wi-Fi · 2.4 GHz';
+	if (val == '5g') return 'Wi-Fi · 5 GHz';
+	return null;
+}
 cfg.foreach('maofan', 'device', (s) => {
 	if (type(s.mac) == 'string') {
+		let acc = (type(s.access) == 'string' && length(trim(s.access))) ? lc(trim(s.access)) : null;
 		custom_devices[lc(s.mac)] = {
 			name: (type(s.name) == 'string' && length(trim(s.name))) ? trim(s.name) : null,
-			icon: (type(s.icon) == 'string' && length(trim(s.icon))) ? trim(s.icon) : null
+			icon: (type(s.icon) == 'string' && length(trim(s.icon))) ? trim(s.icon) : null,
+			access: format_custom_access(acc) ? acc : null
 		};
 	}
 });
@@ -266,14 +290,32 @@ function format_wifi_encryption(enc) {
 		return 'OWE';
 	if (enc.wep)
 		return 'WEP';
+	if (type(enc.description) == 'string' && length(trim(enc.description))) {
+		let d = lc(enc.description);
+		if (index(d, 'wpa2') >= 0 && (index(d, 'wpa3') >= 0 || index(d, 'sae') >= 0))
+			return 'WPA2/WPA3';
+		if (index(d, 'wpa3') >= 0 || index(d, 'sae') >= 0)
+			return 'WPA3';
+		if (index(d, 'wpa2') >= 0)
+			return 'WPA2';
+		if (index(d, 'wpa') >= 0)
+			return 'WPA';
+		if (index(d, 'owe') >= 0)
+			return 'OWE';
+		if (index(d, 'wep') >= 0)
+			return 'WEP';
+	}
 	return '已加密';
 }
 
+let wifi_query_mode = lc(trim('' + (cfg.get('maofan', 'main', 'wifi_query') ?? 'auto')));
+let wifi_res = query_wireless(call, wifi_query_mode);
 let wireless = {};
 let radios = [];
-for (let radio in (call('iwinfo', 'devices').devices ?? [])) {
-	let rinfo = call('iwinfo', 'info', { device: radio });
-	let assoc = call('iwinfo', 'assoclist', { device: radio }).results ?? [];
+for (let entry in (wifi_res.list ?? [])) {
+	let radio = entry.device;
+	let rinfo = entry.info ?? {};
+	let assoc = entry.assoc ?? [];
 	let band = (rinfo.frequency ?? 0) >= 5000 ? '5 GHz' : '2.4 GHz';
 	if (rinfo.mode == 'Master' && type(rinfo.ssid) == 'string' && length(rinfo.ssid)) {
 		push(radios, {
@@ -396,19 +438,27 @@ function collect_features() {
 }
 let features = collect_features();
 
-// Fast per-IP active connection counter from /proc/net/nf_conntrack
+// Fast per-IP active connection counter (canonical IPv4/IPv6) + HW_OFFLOAD detection
 let conn_by_ip = {};
+let has_hw_offload_flows = false;
 let raw_ct = fs.readfile('/proc/net/nf_conntrack');
 if (raw_ct) {
 	for (let line in split(raw_ct, '\n')) {
+		if (!has_hw_offload_flows && index(line, '[HW_OFFLOAD]') >= 0)
+			has_hw_offload_flows = true;
 		let m = match(line, /\bsrc=([0-9a-fA-F:.]+)\s+dst=([0-9a-fA-F:.]+)/);
 		if (!m)
 			continue;
-		conn_by_ip[m[1]] = (conn_by_ip[m[1]] ?? 0) + 1;
-		if (m[2] != m[1])
-			conn_by_ip[m[2]] = (conn_by_ip[m[2]] ?? 0) + 1;
+		let k1 = canon_ip(m[1]);
+		let k2 = canon_ip(m[2]);
+		if (length(k1))
+			conn_by_ip[k1] = (conn_by_ip[k1] ?? 0) + 1;
+		if (length(k2) && k2 != k1)
+			conn_by_ip[k2] = (conn_by_ip[k2] ?? 0) + 1;
 	}
 }
+if (features?.offload)
+	features.offload.hw_flows = has_hw_offload_flows;
 
 // Build verified online clients list:
 // 1) All currently associated Wi-Fi stations (iwinfo assoclist) are guaranteed online
@@ -458,13 +508,27 @@ for (let mac, client in online_map) {
 	let display_name = cust?.name ?? orig_name;
 	let w = wireless[mac] ?? null;
 	let lease = dhcp_leases_map[mac] ?? null;
-	let ccount = (ip ? (conn_by_ip[ip] ?? 0) : 0);
+	let ccount = 0;
+	let seen_cip = {};
+	let cand_ips = [];
+	if (ip) push(cand_ips, ip);
+	if (client.ipv6) push(cand_ips, client.ipv6);
+	for (let hi in (names[mac]?.ipaddrs ?? [])) push(cand_ips, hi);
+	for (let hi6 in (names[mac]?.ip6addrs ?? [])) push(cand_ips, hi6);
+	for (let ci in cand_ips) {
+		let ck = canon_ip(ci);
+		if (length(ck) && !seen_cip[ck]) {
+			seen_cip[ck] = true;
+			ccount += (conn_by_ip[ck] ?? 0);
+		}
+	}
 
 	push(client_list, {
 		mac: client.mac,
 		name: display_name,
 		hostname: orig_name,
 		custom_name: cust?.name ?? null,
+		custom_access: cust?.access ?? null,
 		icon: cust?.icon ?? null,
 		ip: ip,
 		ipv6: client.ipv6,
@@ -472,7 +536,7 @@ for (let mac, client in online_map) {
 		state: client.state,
 		online: true,
 		last_seen: now,
-		access: w ? ('Wi-Fi · ' + w.band) : '有线／待识别',
+		access: format_custom_access(cust?.access) ?? (w ? ('Wi-Fi · ' + w.band) : '有线／待识别'),
 		signal: w?.signal ?? null,
 		wireless: w,
 		dhcp_expires: lease?.expires ?? null,
@@ -584,9 +648,10 @@ function is_physical_wired_dev(name, switch_cpu_devs) {
 	return true;
 }
 
-function collect_ports(wan_status, lan_status) {
+function collect_ports(wans, lan_status, uplink_role) {
 	let ports = [];
 	let seen = {};
+	let wan_phys_devs = {};
 	let board_cfg = parse(fs.readfile('/etc/board.json'));
 
 	// Identify switch CPU devices (e.g. eth2) and SFP port masks from board.json
@@ -611,28 +676,60 @@ function collect_ports(wan_status, lan_status) {
 		}
 	}
 
-	// 1. WAN port (strip VLAN suffix like eth0.2 -> eth0 for physical link check)
-	let wan_dev = wan_status?.device ?? board_cfg?.network?.wan?.device;
-	if (type(wan_dev) == 'string' && index(wan_dev, '.') >= 0)
-		wan_dev = split(wan_dev, '.')[0];
-	if (type(wan_dev) == 'string' && fs.access('/sys/class/net/' + wan_dev + '/carrier') && !switch_cpu_devs[wan_dev]) {
-		push(ports, read_netdev_port(wan_dev, 'WAN', 'wan', 'rj45'));
-		seen[wan_dev] = true;
+	let resolve_wan_phys = (w) => {
+		let d = strip_vlan(w?.phys_device ?? w?.status?.device);
+		if (!d && w?.name) {
+			let uci_dev = cfg.get('network', w.name, 'device') ?? cfg.get('network', w.name, 'ifname');
+			if (type(uci_dev) == 'string')
+				d = strip_vlan(uci_dev);
+		}
+		return d;
+	};
+
+	// 1. WAN ports (skipped on a bypass router where LAN is the only uplink)
+	if (uplink_role != 'lan') {
+		for (let w in (wans ?? [])) {
+			let wd = resolve_wan_phys(w);
+			if (type(wd) == 'string' && length(wd))
+				wan_phys_devs[wd] = true;
+		}
+		cfg.foreach('network', 'interface', (s) => {
+			let iname = s['.name'];
+			if (!iname || iname == 'loopback' || iname == 'lan')
+				return;
+			let d = strip_vlan(type(s.device) == 'string' ? s.device : (type(s.ifname) == 'string' ? s.ifname : null));
+			if (type(d) == 'string' && is_physical_wired_dev(d, switch_cpu_devs))
+				wan_phys_devs[d] = true;
+		});
+
+		let wan_count = length(wans ?? []);
+		for (let w in (wans ?? [])) {
+			let wan_dev = resolve_wan_phys(w);
+			if (type(wan_dev) == 'string' && !seen[wan_dev] && fs.access('/sys/class/net/' + wan_dev + '/carrier') && !switch_cpu_devs[wan_dev]) {
+				let label = wan_count > 1 ? w.label : 'WAN';
+				push(ports, read_netdev_port(wan_dev, label, 'wan', 'rj45'));
+				seen[wan_dev] = true;
+			}
+		}
+		if (!length(ports)) {
+			let fallback_wan = strip_vlan(board_cfg?.network?.wan?.device);
+			if (type(fallback_wan) == 'string' && fs.access('/sys/class/net/' + fallback_wan + '/carrier') && !switch_cpu_devs[fallback_wan]) {
+				push(ports, read_netdev_port(fallback_wan, 'WAN', 'wan', 'rj45'));
+				seen[fallback_wan] = true;
+			}
+		}
 	}
 
-	// 2. DSA / bridge / standalone LAN ports (board.json + active br-lan/brif + UCI br-lan + sysfs lan*)
+	// 2. DSA / bridge / standalone LAN ports (active br-lan/brif + UCI br-lan + sysfs lan*, board.json fallback)
 	let dsa_lans = [];
 	let add_lan_port = (name) => {
-		if (type(name) != 'string' || seen[name])
+		if (type(name) != 'string' || seen[name] || wan_phys_devs[name])
 			return;
 		if (!is_physical_wired_dev(name, switch_cpu_devs))
 			return;
 		push(dsa_lans, name);
 		seen[name] = true;
 	};
-
-	for (let p in (board_cfg?.network?.lan?.ports ?? []))
-		add_lan_port(p);
 
 	let lan_dev = lan_status?.l3_device ?? lan_status?.device ?? 'br-lan';
 	if (type(lan_dev) == 'string' && match(lan_dev, /^[A-Za-z0-9_-]{1,32}$/)) {
@@ -655,6 +752,11 @@ function collect_ports(wan_status, lan_status) {
 		let name = split(path, '/')[4];
 		if (match(name, /^lan[0-9]+$/))
 			add_lan_port(name);
+	}
+
+	if (!length(dsa_lans)) {
+		for (let p in (board_cfg?.network?.lan?.ports ?? []))
+			add_lan_port(p);
 	}
 
 	sort(dsa_lans, (a, b) => {
@@ -714,7 +816,7 @@ function collect_ports(wan_status, lan_status) {
 	return ports;
 }
 
-let ports = collect_ports(wan, lan);
+let ports = collect_ports(wan_info.wans, lan, wan_info.role);
 
 function collect_usb_ports() {
 	let hubs = [];
@@ -795,20 +897,6 @@ function collect_usb_ports() {
 }
 
 let usb_ports = collect_usb_ports();
-
-// Extract default IPv4 gateway & WAN DNS servers
-let wan_gateway = null;
-for (let r in (wan.route ?? [])) {
-	if (r?.target == '0.0.0.0' && r?.mask == 0 && r?.nexthop) {
-		wan_gateway = r.nexthop;
-		break;
-	}
-}
-let wan_dns = [];
-for (let d in (wan['dns-server'] ?? [])) {
-	if (type(d) == 'string' && length(d))
-		push(wan_dns, d);
-}
 
 // Detect nlbwmon accounting cycle label
 let nlbw_period = '本期';
@@ -962,7 +1050,8 @@ for (let mac in keys(offline_candidates)) {
 		state: 'OFFLINE',
 		online: false,
 		last_seen: last_seen,
-		access: known.access ?? '历史记录',
+		custom_access: cust?.access ?? null,
+		access: format_custom_access(cust?.access) ?? known.access ?? '历史记录',
 		signal: null,
 		wireless: null,
 		dhcp_expires: lease?.expires ?? null,
@@ -980,13 +1069,19 @@ sort(offline_list, (a, b) => {
 	return tb - ta;
 });
 
-let nat = parse(fs.readfile('/tmp/maofan-nat.json'));
-if (nat && (
-	nat.wan_ip != wan['ipv4-address']?.[0]?.address ||
-	nat.device != dev ||
-	nat.server != (cfg.get('maofan', 'main', 'stun_host') ?? 'stun6.gou.fan')
-)) {
-	nat = null;
+let stun_host = cfg.get('maofan', 'main', 'stun_host') ?? 'stun6.gou.fan';
+let raw_nat = parse(fs.readfile('/tmp/maofan-nat.json'));
+function match_wan_nat(raw_n, w, shost) {
+	if (!raw_n || type(raw_n) != 'object' || !w)
+		return null;
+	let entry = raw_n.wans?.[w.name];
+	if (!entry && !raw_n.wans)
+		entry = raw_n;
+	if (!entry || type(entry) != 'object')
+		return null;
+	if (entry.wan_ip != w.ip || entry.device != w.device || entry.server != shost)
+		return null;
+	return entry;
 }
 
 // Read RAM ring-buffer cache from maofan-collector (if running & fresh)
@@ -996,7 +1091,8 @@ if (cache && type(cache) == 'object') {
 	let max_stale = (cache.interval ?? 3) * 10;
 	if (max_stale < 30)
 		max_stale = 30;
-	if (cache.wan == iface && cache.device == dev && (now - (cache.updated ?? 0)) <= max_stale)
+	let sig_ok = cache.wan_sig != null ? (cache.wan_sig == wan_info.signature) : (cache.wan == iface);
+	if (sig_ok && (now - (cache.updated ?? 0)) <= max_stale)
 		cache_valid = true;
 }
 
@@ -1034,49 +1130,95 @@ if (!accounting_available && (
 	}
 }
 
-function pick_ipv6_entry(list, with_mask) {
-	if (type(list) != 'array')
-		return null;
-	for (let item in list) {
-		let addr = item?.address;
-		if (type(addr) != 'string' || !length(addr))
-			continue;
-		let la = lc(addr);
-		// Only accept global unicast IPv6 (2000::/3); exclude fe80:: link-local and fc00::/7 ULA
-		if (!match(la, /^[23][0-9a-f]{3}:/))
-			continue;
-		return (with_mask && item.mask != null) ? (addr + '/' + item.mask) : addr;
-	}
-	return null;
+let wans_out = [];
+for (let w in wan_info.wans) {
+	let wlat = (cache_valid && cache.wan_latencies?.[w.name]?.ip == w.gateway)
+		? cache.wan_latencies[w.name].ms
+		: ((cache_valid && w.name == iface && cache.gateway_latency_ip == w.gateway) ? cache.gateway_latency_ms : null);
+	let wrate = cache_valid ? (cache.wan_rates?.[w.name] ?? null) : null;
+	let wnat = match_wan_nat(raw_nat, w, stun_host);
+	push(wans_out, {
+		name: w.name,
+		label: w.label,
+		role: w.role,
+		bypass: w.bypass,
+		up: w.up,
+		device: w.device,
+		phys_device: w.phys_device,
+		proto: w.proto,
+		metric: w.metric,
+		uptime: w.uptime,
+		ip: w.ip,
+		gateway: w.gateway,
+		gateway_latency_ms: wlat,
+		dns: w.dns,
+		ipv6: w.ipv6,
+		ipv6_addr: w.ipv6_addr,
+		ipv6_prefix: w.ipv6_prefix,
+		counters: wan_counters[w.name] ?? null,
+		rate: wrate,
+		nat: wnat
+	});
 }
 
-let wan_ipv6_addr = pick_ipv6_entry(wan6['ipv6-address'], false) ??
-	pick_ipv6_entry(wan['ipv6-address'], false);
-let wan_ipv6_prefix = pick_ipv6_entry(wan6['ipv6-prefix'], true) ??
-	pick_ipv6_entry(wan['ipv6-prefix'], true) ??
-	pick_ipv6_entry(wan6['ipv6-prefix-assignment'], true);
-let wan_ipv6_any = wan_ipv6_addr ?? wan_ipv6_prefix;
+let primary_out = null;
+for (let wo in wans_out) {
+	if (wo.name == iface) {
+		primary_out = wo;
+		break;
+	}
+}
+let nat = primary_out?.nat ?? null;
+if (!nat) {
+	for (let wo in wans_out) {
+		if (wo.nat) {
+			nat = wo.nat;
+			break;
+		}
+	}
+}
+
+function clean_board_model(b) {
+	let raw = trim('' + (b?.model ?? ''));
+	// Strip useless x86 DMI placeholder tokens like "Default string", "To be filled by O.E.M."
+	let cleaned = replace(raw, /(Default string|To be filled by O\.E\.M\.|System Product Name|System manufacturer|Not Specified)/ig, '');
+	cleaned = trim(replace(cleaned, /\s+/g, ' '));
+	if (length(cleaned) >= 2 && !match(cleaned, /^[\s\/.,_-]+$/))
+		return cleaned;
+	let sys = trim('' + (b?.system ?? ''));
+	if (length(sys) >= 2)
+		return sys;
+	let host = trim('' + (b?.hostname ?? ''));
+	return length(host) ? host : (length(raw) ? raw : 'OpenWrt');
+}
 
 let response = {
 	time: now,
 	uptime: info.uptime,
 	board: {
-		model: board.model,
+		model: clean_board_model(board),
 		release: board.release?.description
 	},
 	wan: {
 		name: iface,
-		up: wan.up,
-		device: dev,
-		proto: wan.proto,
-		ip: wan['ipv4-address']?.[0]?.address,
-		gateway: wan_gateway,
-		gateway_latency_ms: (cache_valid && cache.gateway_latency_ip == wan_gateway) ? cache.gateway_latency_ms : null,
-		dns: wan_dns,
-		ipv6: wan_ipv6_any,
-		ipv6_addr: wan_ipv6_addr,
-		ipv6_prefix: wan_ipv6_prefix
+		role: wan_info.role,
+		bypass: wan_info.bypass,
+		up: wan_info.total_count > 0 ? wan_info.any_up : null,
+		device: primary_out?.device ?? null,
+		proto: primary_out?.proto ?? null,
+		ip: primary_out?.ip ?? null,
+		gateway: primary_out?.gateway ?? null,
+		gateway_latency_ms: primary_out?.gateway_latency_ms ?? null,
+		dns: primary_out?.dns ?? [],
+		ipv6: primary_out?.ipv6 ?? null,
+		ipv6_addr: primary_out?.ipv6_addr ?? null,
+		ipv6_prefix: primary_out?.ipv6_prefix ?? null,
+		online_count: wan_info.online_count,
+		total_count: wan_info.total_count,
+		multi: wan_info.total_count > 1,
+		devices: wan_info.up_devices
 	},
+	wans: wans_out,
 	counters,
 	latest_rate: cache_valid ? cache.wan_latest : null,
 	cpu: ticks,
@@ -1132,6 +1274,23 @@ let response = {
 	update: {
 		enabled: (cfg.get('maofan', 'main', 'update_check') ?? '1') != '0',
 		url: trim(cfg.get('maofan', 'main', 'update_url') ?? '') || 'https://mao.fan/openwrt/theme/latest.json'
+	},
+	settings: {
+		wan: trim('' + (cfg.get('maofan', 'main', 'wan') ?? 'auto')) || 'auto',
+		nav_layout: lc(trim('' + (cfg.get('maofan', 'main', 'nav_layout') ?? 'side'))) == 'top' ? 'top' : 'side',
+		temp_layout: lc(trim('' + (cfg.get('maofan', 'main', 'temp_layout') ?? 'grid'))) == 'stack' ? 'stack' : 'grid',
+		brand_title: trim('' + (cfg.get('maofan', 'main', 'brand_title') ?? '')),
+		wallpaper_mode: lc(trim('' + (cfg.get('maofan', 'main', 'wallpaper_mode') ?? 'bing'))) || 'bing',
+		update_check: (cfg.get('maofan', 'main', 'update_check') ?? '1') != '0',
+		interfaces: map(
+			filter(wan_info.dump_list ?? [], item => item?.interface && item.interface != 'loopback'),
+			item => ({
+				name: item.interface,
+				up: !!item.up,
+				proto: item.proto ?? null,
+				device: item.l3_device ?? item.device ?? null
+			})
+		)
 	}
 };
 

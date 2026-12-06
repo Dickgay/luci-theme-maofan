@@ -21,7 +21,7 @@ var connections = rpc.declare({
 var deviceSave = rpc.declare({
 	object: 'maofan',
 	method: 'device_save',
-	params: ['mac', 'name', 'icon'],
+	params: ['mac', 'name', 'icon', 'access'],
 	expect: {}
 });
 
@@ -39,6 +39,26 @@ var staticIpSave = rpc.declare({
 	expect: {}
 });
 
+var settingsSave = rpc.declare({
+	object: 'maofan',
+	method: 'settings_save',
+	params: ['wan', 'nav_layout', 'temp_layout', 'brand_title', 'wallpaper_mode', 'update_check'],
+	expect: {}
+});
+
+var upgradeStart = rpc.declare({
+	object: 'maofan',
+	method: 'upgrade_start',
+	params: ['use_mirror', 'target'],
+	expect: {}
+});
+
+var upgradeStatus = rpc.declare({
+	object: 'maofan',
+	method: 'upgrade_status',
+	expect: {}
+});
+
 var nat = rpc.declare({
 	object: 'maofan',
 	method: 'nat_start',
@@ -51,8 +71,40 @@ var reboot = rpc.declare({
 	expect: {}
 });
 
+function hasMenuPath(tree, path) {
+	if (!tree || typeof tree !== 'object' || !path)
+		return false;
+	var parts = String(path).split('/');
+	var node = tree;
+	for (var i = 0; i < parts.length; i++) {
+		if (!node || !node.children || !node.children[parts[i]])
+			return false;
+		node = node.children[parts[i]];
+	}
+	return true;
+}
+
+function resolveMenuUrl(tree, candidates, fallback) {
+	var picked = fallback;
+	if (tree && Array.isArray(candidates)) {
+		for (var i = 0; i < candidates.length; i++) {
+			if (hasMenuPath(tree, candidates[i])) {
+				picked = candidates[i];
+				break;
+			}
+		}
+	}
+	return (typeof L !== 'undefined' && L.url) ? L.url(picked) : ('/cgi-bin/luci/' + picked);
+}
+
 return view.extend({
-	render: function() {
+	load: function() {
+		if (ui && ui.menu && typeof ui.menu.load === 'function') {
+			return ui.menu.load().catch(function() { return null; });
+		}
+		return Promise.resolve(null);
+	},
+	render: function(menuTree) {
 		var root = E('div', { 'id': 'maofan-root' });
 		dashboard.mount(root, {
 			snapshot: function(includeHistory) {
@@ -68,8 +120,8 @@ return view.extend({
 					opts.limit || 200
 				);
 			},
-			deviceSave: function(mac, name, icon) {
-				return deviceSave(mac || '', name || '', icon || 'auto');
+			deviceSave: function(mac, name, icon, access) {
+				return deviceSave(mac || '', name || '', icon || 'auto', access || 'auto');
 			},
 			staticIpGet: function(mac) {
 				return staticIpGet(mac || '');
@@ -86,14 +138,32 @@ return view.extend({
 					opts.dns || ''
 				);
 			},
-			dhcpUrl: (typeof L !== 'undefined' && L.url) ? L.url('admin/network/dhcp') : '/cgi-bin/luci/admin/network/dhcp',
-			deviceGatewayUrl: (typeof L !== 'undefined' && L.url) ? L.url('admin/network/device-gateway') : '/cgi-bin/luci/admin/network/device-gateway',
+			settingsSave: function(opts) {
+				opts = opts || {};
+				return settingsSave(
+					opts.wan != null ? String(opts.wan) : 'auto',
+					opts.nav_layout === 'top' ? 'top' : 'side',
+					opts.temp_layout === 'stack' ? 'stack' : 'grid',
+					opts.brand_title != null ? String(opts.brand_title) : '',
+					opts.wallpaper_mode != null ? String(opts.wallpaper_mode) : 'bing',
+					opts.update_check !== false
+				);
+			},
+			dhcpUrl: resolveMenuUrl(menuTree, ['admin/network/dhcp'], 'admin/network/dhcp'),
+			deviceGatewayUrl: resolveMenuUrl(menuTree, ['admin/network/device-gateway'], 'admin/network/device-gateway'),
 			urls: {
-				wireless: (typeof L !== 'undefined' && L.url) ? L.url('admin/network/wireless') : '/cgi-bin/luci/admin/network/wireless',
-				network: (typeof L !== 'undefined' && L.url) ? L.url('admin/network/network') : '/cgi-bin/luci/admin/network/network',
-				firewall: (typeof L !== 'undefined' && L.url) ? L.url('admin/network/firewall') : '/cgi-bin/luci/admin/network/firewall',
-				syslog: (typeof L !== 'undefined' && L.url) ? L.url('admin/status/syslog') : '/cgi-bin/luci/admin/status/syslog',
-				software: (typeof L !== 'undefined' && L.url) ? L.url('admin/system/package-manager') : '/cgi-bin/luci/admin/system/package-manager'
+				wireless: resolveMenuUrl(menuTree, ['admin/network/wireless'], 'admin/network/wireless'),
+				network: resolveMenuUrl(menuTree, ['admin/network/network'], 'admin/network/network'),
+				firewall: resolveMenuUrl(menuTree, ['admin/network/firewall'], 'admin/network/firewall'),
+				syslog: resolveMenuUrl(menuTree, ['admin/status/logs/syslog', 'admin/status/logs', 'admin/status/syslog'], 'admin/status/syslog'),
+				software: resolveMenuUrl(menuTree, ['admin/system/package-manager', 'admin/system/opkg'], 'admin/system/package-manager')
+			},
+			upgradeStart: function(opts) {
+				opts = opts || {};
+				return upgradeStart(opts.use_mirror !== false, opts.target ? String(opts.target) : '');
+			},
+			upgradeStatus: function() {
+				return upgradeStatus();
 			},
 			nat: nat,
 			reboot: function() {
