@@ -53,8 +53,24 @@ jobs:
           test "${#packages[@]}" -eq 1
           mkdir "$RUNNER_TEMP/distribution"
           cp "${packages[0]}" "$RUNNER_TEMP/distribution/"
-          cd "$RUNNER_TEMP/distribution"
-          sha256sum ./*.apk > SHA256SUMS
+
+      - name: Sign and verify the native APK
+        run: |
+          set -euo pipefail
+          apk_bin="$RUNNER_TEMP/$SDK/staging_dir/host/bin/apk"
+          distribution="$RUNNER_TEMP/distribution"
+          cd "$distribution"
+          key_work=$(mktemp -d "$RUNNER_TEMP/maofan-signing.XXXXXX")
+          trap 'rm -rf "$key_work"' EXIT
+          umask 077
+          mkdir "$key_work/keys"
+          public_key=maofan-1.1.0-r1-apk.pem
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$key_work/private.pem"
+          openssl pkey -in "$key_work/private.pem" -pubout -out "$key_work/keys/$public_key"
+          "$apk_bin" --allow-untrusted adbsign --reset-signatures --sign-key "$key_work/private.pem" ./*.apk
+          "$apk_bin" --keys-dir "$key_work/keys" verify ./*.apk
+          install -m644 "$key_work/keys/$public_key" "$public_key"
+          sha256sum ./*.apk "$public_key" > SHA256SUMS
 
       - name: Build an EFI image with ImageBuilder and verify installed files
         working-directory: ${{ runner.temp }}
@@ -62,6 +78,7 @@ jobs:
           set -euo pipefail
           cd "$IMAGEBUILDER"
           cp ../distribution/*.apk packages/
+          install -m644 ../distribution/*.pem keys/
           # ImageBuilder clears make overrides before building the target images.
           sed -Ei '/^CONFIG_(GRUB_IMAGES|ISO_IMAGES|QCOW2_IMAGES|VDI_IMAGES|VMDK_IMAGES|VHDX_IMAGES|TARGET_ROOTFS_EXT4FS|TARGET_ROOTFS_TARGZ)=/d' .config
           make image PROFILE=generic PACKAGES='luci nlbwmon luci-maofan-bundle' ROOTFS_FILESYSTEM=squashfs
