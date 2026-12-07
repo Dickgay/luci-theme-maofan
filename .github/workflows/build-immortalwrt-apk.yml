@@ -145,7 +145,7 @@ jobs:
           test -f "$root/usr/share/maofan/collector.uc"
           if [[ "$PACKAGE_VERSION" == 1.2.0-r3 ]]; then
             sudo cmp "$root/usr/share/maofan/snapshot.uc" \
-              "$GITHUB_WORKSPACE/upstream-source/packages/maofan-data/root/usr/share/maofan/snapshot.uc"
+              "$RUNNER_TEMP/$SDK/package/luci-maofan-bundle/files/usr/share/maofan/snapshot.uc"
             sudo grep -Fq "'k10temp'" "$root/usr/share/maofan/snapshot.uc"
           fi
           test -f "$root/etc/config/maofan"
