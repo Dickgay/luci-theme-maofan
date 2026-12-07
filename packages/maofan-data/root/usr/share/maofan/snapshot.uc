@@ -126,6 +126,16 @@ for (let z in fs.glob('/sys/class/thermal/thermal_zone*') ?? []) {
 			push(cpu_temps, val);
 	}
 }
+// AMD x86 exposes the CPU control temperature (Tctl) via hwmon.
+if (!length(cpu_temps)) {
+	for (let h in fs.glob('/sys/class/hwmon/hwmon*') ?? []) {
+		if (trim(fs.readfile(h + '/name') ?? '') != 'k10temp')
+			continue;
+		let t = num(h + '/temp1_input');
+		if (t != null && t > 0 && t < 200000)
+			push(cpu_temps, t / 1000.0);
+	}
+}
 let cpu_temp = length(cpu_temps) ? max(...cpu_temps) : (length(all_temps) ? max(...all_temps) : null);
 
 let hints = call('luci-rpc', 'getHostHints');
