@@ -17,7 +17,9 @@
 
 ## 更新
 
-从本仓库的 [GitHub Releases](https://github.com/Dickgay/luci-theme-maofan/releases) 下载新版 APK、同一次发布的公钥和 `SHA256SUMS`，核对后先导入新版的签名公钥，再按上面的网页流程上传安装新版 APK。签名公钥已在列表中时可直接安装。`luci-maofan-bundle` 的更新入口是本仓库 Releases。上游安装脚本和内置更新入口适用于 IPK 版。
+已安装 `1.2.0-r2` 或更高版本时，在 MaoFan **设置 → 检查更新** 中查看适用于当前 ImmortalWrt 的新版。选择 **立即在线升级** 后，路由器会从本仓库的 Release 下载 APK，校验文件和签名，再用 APK 包管理器安装。检查和下载默认通过 GH-Proxy 加速，失败时回退 GitHub 直连。新版沿用同一发布公钥，首次导入后可以继续使用。
+
+从 `1.2.0-r1` 或更早版本迁移时，先按上面的 LuCI 流程导入新版签名公钥并手动上传一次新版 APK。Release 页面也保留了 APK、公钥和校验文件，供手动安装。
 
 ## 固件集成
 

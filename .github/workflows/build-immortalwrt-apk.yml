@@ -84,7 +84,7 @@ jobs:
         run: |
           set -euo pipefail
           sdk="$RUNNER_TEMP/$SDK"
-          bash packaging/immortalwrt/stage-bundle.sh "$sdk" "$GITHUB_WORKSPACE/upstream-source" "${PACKAGE_VERSION%-r1}"
+          bash packaging/immortalwrt/stage-bundle.sh "$sdk" "$GITHUB_WORKSPACE/upstream-source" "$PACKAGE_VERSION"
           cd "$sdk"
           printf 'CONFIG_PACKAGE_luci-maofan-bundle=m\n' >> .config
           make defconfig
@@ -95,6 +95,8 @@ jobs:
           cp "${packages[0]}" "$RUNNER_TEMP/distribution/"
 
       - name: Sign and verify the native APK
+        env:
+          MAOFAN_APK_SIGNING_KEY: ${{ secrets.MAOFAN_APK_SIGNING_KEY }}
         run: |
           set -euo pipefail
           apk_bin="$RUNNER_TEMP/$SDK/staging_dir/host/bin/apk"
@@ -105,8 +107,11 @@ jobs:
           umask 077
           mkdir "$key_work/keys"
           public_key="$PUBLIC_KEY"
-          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$key_work/private.pem"
+          test -n "$MAOFAN_APK_SIGNING_KEY"
+          printf '%s\n' "$MAOFAN_APK_SIGNING_KEY" > "$key_work/private.pem"
+          unset MAOFAN_APK_SIGNING_KEY
           openssl pkey -in "$key_work/private.pem" -pubout -out "$key_work/keys/$public_key"
+          cmp "$key_work/keys/$public_key" "$GITHUB_WORKSPACE/packaging/immortalwrt/maofan-apk.pub.pem"
           "$apk_bin" --allow-untrusted adbsign --reset-signatures --sign-key "$key_work/private.pem" ./*.apk
           "$apk_bin" --keys-dir "$key_work/keys" verify ./*.apk
           install -m644 "$key_work/keys/$public_key" "$public_key"
@@ -140,6 +145,9 @@ jobs:
           test "$(readlink "$root/etc/rc.d/S95maofan-collector")" = ../init.d/maofan-collector
           test -f "$root/etc/uci-defaults/30-luci-theme-maofan"
           sudo chroot "$root" /usr/libexec/maofan-stun -V
+          sudo python3 "$GITHUB_WORKSPACE/packaging/immortalwrt/check-updater.py" "$root" "$FIRMWARE"
+          node --check "$root/www/luci-static/resources/maofan/dashboard.js"
+          node --check "$root/www/luci-static/resources/view/maofan/overview.js"
 
       - name: Upload the ImageBuilder-ready APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

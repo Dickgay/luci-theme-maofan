@@ -13,7 +13,7 @@ define Package/luci-maofan-bundle
   CATEGORY:=LuCI
   TITLE:=MaoFan theme, dashboard, collector and NAT probe
   URL:=https://github.com/huladabang/luci-theme-maofan
-  DEPENDS:=+luci-base +ucode +ucode-mod-fs +ucode-mod-ubus +ucode-mod-uci +rpcd
+  DEPENDS:=+luci-base +curl +ca-bundle +jsonfilter +ucode +ucode-mod-fs +ucode-mod-ubus +ucode-mod-uci +rpcd
 endef
 
 define Package/luci-maofan-bundle/description

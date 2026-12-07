@@ -3,7 +3,7 @@ set -euo pipefail
 
 upstream_tag=$(gh api repos/huladabang/luci-theme-maofan/releases/latest --jq '.tag_name')
 [[ "$upstream_tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]
-package_version="${BASH_REMATCH[1]}-r1"
+package_version="${BASH_REMATCH[1]}-r2"
 firmware_version=$(gh api --paginate 'repos/immortalwrt/immortalwrt/tags?per_page=100' --jq '.[].name' |
     sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' | sort -V | tail -1)
 [[ "$firmware_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
