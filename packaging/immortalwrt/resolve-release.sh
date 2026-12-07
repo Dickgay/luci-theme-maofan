@@ -4,6 +4,14 @@ set -euo pipefail
 upstream_tag=$(gh api repos/huladabang/luci-theme-maofan/releases/latest --jq '.tag_name')
 [[ "$upstream_tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]
 package_version="${BASH_REMATCH[1]}-r2"
+source_repository=huladabang/luci-theme-maofan
+source_ref="refs/tags/$upstream_tag"
+if [[ "$upstream_tag" == v1.2.0 ]]; then
+    # This downstream release includes the device-verified AMD temperature fix.
+    package_version=1.2.0-r3
+    source_repository="$GITHUB_REPOSITORY"
+    source_ref=66bc4eafeaec0dc289eeea1292107ce0fd67c970
+fi
 firmware_version=$(gh api --paginate 'repos/immortalwrt/immortalwrt/tags?per_page=100' --jq '.[].name' |
     sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' | sort -V | tail -1)
 [[ "$firmware_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -22,5 +30,6 @@ elif ! grep -Fq '(HTTP 404)' "$RUNNER_TEMP/release-status"; then
     cat "$RUNNER_TEMP/release-status" >&2
     exit 1
 fi
-printf 'tag=%s\nversion=%s\nfirmware=%s\nrelease=%s\npackage=%s\nkey=%s\n' \
-    "$upstream_tag" "$package_version" "$firmware_version" "$release" "$package" "$key" >> "$GITHUB_OUTPUT"
+printf 'tag=%s\nversion=%s\nfirmware=%s\nrelease=%s\npackage=%s\nkey=%s\nsource_repository=%s\nsource_ref=%s\n' \
+    "$upstream_tag" "$package_version" "$firmware_version" "$release" "$package" "$key" \
+    "$source_repository" "$source_ref" >> "$GITHUB_OUTPUT"

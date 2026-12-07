@@ -30,6 +30,8 @@ jobs:
       release: ${{ steps.release.outputs.release }}
       key: ${{ steps.release.outputs.key }}
       package: ${{ steps.release.outputs.package }}
+      source_repository: ${{ steps.release.outputs.source_repository }}
+      source_ref: ${{ steps.release.outputs.source_ref }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -59,11 +61,11 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Check out the exact upstream release
+      - name: Check out the exact package source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          repository: huladabang/luci-theme-maofan
-          ref: refs/tags/${{ needs.discover.outputs.tag }}
+          repository: ${{ needs.discover.outputs.source_repository }}
+          ref: ${{ needs.discover.outputs.source_ref }}
           path: upstream-source
           persist-credentials: false
 
@@ -141,6 +143,11 @@ jobs:
           test -f "$root/usr/share/ucode/luci/template/themes/maofan/header.ut"
           test -x "$root/usr/libexec/rpcd/maofan"
           test -f "$root/usr/share/maofan/collector.uc"
+          if [[ "$PACKAGE_VERSION" == 1.2.0-r3 ]]; then
+            sudo cmp "$root/usr/share/maofan/snapshot.uc" \
+              "$GITHUB_WORKSPACE/upstream-source/packages/maofan-data/root/usr/share/maofan/snapshot.uc"
+            sudo grep -Fq "'k10temp'" "$root/usr/share/maofan/snapshot.uc"
+          fi
           test -f "$root/etc/config/maofan"
           test "$(readlink "$root/etc/rc.d/S95maofan-collector")" = ../init.d/maofan-collector
           test -f "$root/etc/uci-defaults/30-luci-theme-maofan"
@@ -167,6 +174,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
       RELEASE_TAG: ${{ needs.discover.outputs.release }}
       APK: ${{ needs.discover.outputs.package }}
+      PACKAGE_VERSION: ${{ needs.discover.outputs.version }}
       PUBLIC_KEY: ${{ needs.discover.outputs.key }}
       UPSTREAM_TAG: ${{ needs.discover.outputs.tag }}
       FIRMWARE: ${{ needs.discover.outputs.firmware }}
@@ -186,10 +194,18 @@ jobs:
             fi
             gh release upload "$RELEASE_TAG" "$APK" "$PUBLIC_KEY" SHA256SUMS --clobber
           else
+            notes="$RUNNER_TEMP/maofan-release-notes.md"
+            {
+              printf '基于 [MaoFan %s](https://github.com/huladabang/luci-theme-maofan/releases/tag/%s)。\n\n' "$UPSTREAM_TAG" "$UPSTREAM_TAG"
+              if [[ "$PACKAGE_VERSION" == 1.2.0-r3 ]]; then
+                printf '修复 AMD 芯片温度显示，已在设备上进行验证。\n\n'
+              fi
+              printf '已导入本仓库统一公钥的用户，可在「系统 → 软件包」直接上传 APK 覆盖升级。首次安装请先导入随包提供的公钥。\n'
+            } > "$notes"
             gh release create "$RELEASE_TAG" "$APK" "$PUBLIC_KEY" SHA256SUMS \
               --draft --target "$GITHUB_SHA" \
-              --title "MaoFan $UPSTREAM_TAG APK · ImmortalWrt $FIRMWARE x86/64" \
-              --notes "基于 [MaoFan $UPSTREAM_TAG](https://github.com/huladabang/luci-theme-maofan/releases/tag/$UPSTREAM_TAG)。请在 LuCI 网页导入本 Release 的 .pem 公钥，再通过「系统 → 软件包」上传 .apk。完整步骤见仓库首页。"
+              --title "MaoFan $PACKAGE_VERSION APK · ImmortalWrt $FIRMWARE x86/64" \
+              --notes-file "$notes"
           fi
           gh release view "$RELEASE_TAG" --json isDraft,assets | jq -e --arg apk "$APK" --arg key "$PUBLIC_KEY" '
             .isDraft and ([.assets[].name] | sort) == (["SHA256SUMS", $apk, $key] | sort)
