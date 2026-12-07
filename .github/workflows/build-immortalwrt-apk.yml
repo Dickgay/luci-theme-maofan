@@ -98,7 +98,7 @@ jobs:
 
       - name: Sign and verify the native APK
         env:
-          MAOFAN_APK_SIGNING_KEY: ${{ secrets.MAOFAN_APK_SIGNING_KEY }}
+          OPENWRT_APK_SIGNING_KEY_20261207: ${{ secrets.OPENWRT_APK_SIGNING_KEY_20261207 }}
         run: |
           set -euo pipefail
           apk_bin="$RUNNER_TEMP/$SDK/staging_dir/host/bin/apk"
@@ -109,9 +109,9 @@ jobs:
           umask 077
           mkdir "$key_work/keys"
           public_key="$PUBLIC_KEY"
-          test -n "$MAOFAN_APK_SIGNING_KEY"
-          printf '%s\n' "$MAOFAN_APK_SIGNING_KEY" > "$key_work/private.pem"
-          unset MAOFAN_APK_SIGNING_KEY
+          test -n "$OPENWRT_APK_SIGNING_KEY_20261207"
+          printf '%s\n' "$OPENWRT_APK_SIGNING_KEY_20261207" > "$key_work/private.pem"
+          unset OPENWRT_APK_SIGNING_KEY_20261207
           openssl pkey -in "$key_work/private.pem" -pubout -out "$key_work/keys/$public_key"
           cmp "$key_work/keys/$public_key" "$GITHUB_WORKSPACE/packaging/immortalwrt/maofan-apk.pub.pem"
           "$apk_bin" --allow-untrusted adbsign --reset-signatures --sign-key "$key_work/private.pem" ./*.apk
@@ -143,7 +143,8 @@ jobs:
           test -f "$root/usr/share/ucode/luci/template/themes/maofan/header.ut"
           test -x "$root/usr/libexec/rpcd/maofan"
           test -f "$root/usr/share/maofan/collector.uc"
-          if [[ "$PACKAGE_VERSION" == 1.2.0-r3 ]]; then
+          sudo cmp "$root/usr/share/maofan/maofan-apk.pub.pem" "$GITHUB_WORKSPACE/packaging/immortalwrt/maofan-apk.pub.pem"
+          if [[ "$PACKAGE_VERSION" == 1.2.0-r4 ]]; then
             sudo cmp "$root/usr/share/maofan/snapshot.uc" \
               "$RUNNER_TEMP/$SDK/package/luci-maofan-bundle/files/usr/share/maofan/snapshot.uc"
             sudo grep -Fq "'k10temp'" "$root/usr/share/maofan/snapshot.uc"
@@ -197,10 +198,12 @@ jobs:
             notes="$RUNNER_TEMP/maofan-release-notes.md"
             {
               printf '基于 [MaoFan %s](https://github.com/huladabang/luci-theme-maofan/releases/tag/%s)。\n\n' "$UPSTREAM_TAG" "$UPSTREAM_TAG"
-              if [[ "$PACKAGE_VERSION" == 1.2.0-r3 ]]; then
+              if [[ "$PACKAGE_VERSION" == 1.2.0-r4 ]]; then
                 printf '修复 AMD 芯片温度显示，已在设备上进行验证。\n\n'
+                printf '本版更换了 APK 签名密钥，旧公钥无法验证新版。旧版主题内置旧公钥，请从本发布下载 openwrt-apk-20261207.pub.pem 和 APK，核对 SHA256SUMS，把新公钥放入 /etc/apk/keys/，执行 apk verify 后手动覆盖升级一次。升级成功后可继续使用主题在线升级。公钥 SHA-256：a4859a632985f63add22451bc29d8dd968ab5aeced70f2d8c57f9368874b7e18。\n'
+              else
+                printf '请先导入随包提供的公钥。仍使用 1.2.0-r3 或更早 APK 的用户，换钥后需先手动升级一次。\n'
               fi
-              printf '已导入本仓库统一公钥的用户，可在「系统 → 软件包」直接上传 APK 覆盖升级。首次安装请先导入随包提供的公钥。\n'
             } > "$notes"
             gh release create "$RELEASE_TAG" "$APK" "$PUBLIC_KEY" SHA256SUMS \
               --draft --target "$GITHUB_SHA" \

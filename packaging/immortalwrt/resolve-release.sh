@@ -8,7 +8,7 @@ source_repository=huladabang/luci-theme-maofan
 source_ref="refs/tags/$upstream_tag"
 if [[ "$upstream_tag" == v1.2.0 ]]; then
     # This downstream release includes the device-verified AMD temperature fix.
-    package_version=1.2.0-r3
+    package_version=1.2.0-r4
     source_repository="$GITHUB_REPOSITORY"
     source_ref=66bc4eafeaec0dc289eeea1292107ce0fd67c970
 fi
@@ -17,7 +17,7 @@ firmware_version=$(gh api --paginate 'repos/immortalwrt/immortalwrt/tags?per_pag
 [[ "$firmware_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 release="v$package_version-immortalwrt-$firmware_version-x86-64"
 package="luci-maofan-bundle-$package_version.apk"
-key="maofan-$package_version-apk.pem"
+key="openwrt-apk-20261207.pub.pem"
 if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$release" > "$RUNNER_TEMP/existing-release.json" 2> "$RUNNER_TEMP/release-status"; then
     jq -e --arg apk "$package" --arg key "$key" '
         (.draft or ((.prerelease | not) and ([.assets[].name] | sort) == (["SHA256SUMS", $apk, $key] | sort)))

@@ -77,6 +77,12 @@ curl -fsSL https://raw.githubusercontent.com/huladabang/luci-theme-maofan/main/i
 
 ## 手动安装与源码编译
 
+### 本仓库签名 APK：密钥更换
+
+从 [本仓库 Releases](https://github.com/Dickgay/luci-theme-maofan/releases) 下载面向 ImmortalWrt 25.12.2 x86/64 的 `luci-maofan-bundle` APK、新公钥 `openwrt-apk-20261207.pub.pem` 和 `SHA256SUMS`。自 `1.2.0-r4` 起启用新密钥，公钥 SHA-256 为 `a4859a632985f63add22451bc29d8dd968ab5aeced70f2d8c57f9368874b7e18`。
+
+旧版主题的在线升级内置旧公钥，不能验证新版。请在核对校验和后手动升级一次：将新公钥复制到 `/etc/apk/keys/`，运行 `apk verify /tmp/luci-maofan-bundle-1.2.0-r4.apk`，验签成功后执行 `apk add /tmp/luci-maofan-bundle-1.2.0-r4.apk`。升级后可继续使用主题在线升级。不需要关闭验签；IPK 安装不受影响。
+
 ### 手动下载 `.ipk` 安装
 
 从 [Releases](https://github.com/huladabang/luci-theme-maofan/releases) 下载最新版本的三个架构无关安装包并上传至路由器 `/tmp/`：
