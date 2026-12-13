@@ -18,11 +18,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  discover:
-    if: github.repository == 'Dickgay/luci-theme-maofan' && github.ref == 'refs/heads/main'
+  sync:
+    if: github.repository == 'Dickgay/luci-theme-maofan' && github.ref == 'refs/heads/apk-build'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    steps:
+      - name: Fast-forward main to the upstream main branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          comparison=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...huladabang:main")
+          if ! jq -e '.behind_by == 0' <<< "$comparison" >/dev/null; then
+            echo "::error::main contains commits outside upstream main and cannot be fast-forwarded."
+            exit 1
+          fi
+          if jq -e '.ahead_by > 0' <<< "$comparison" >/dev/null; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main --jq .message
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/compare/main...huladabang:main" --jq .status | grep -Fx identical
+
+  discover:
+    if: github.repository == 'Dickgay/luci-theme-maofan' && github.ref == 'refs/heads/apk-build'
+    runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.release.outputs.tag }}
       version: ${{ steps.release.outputs.version }}
@@ -30,16 +49,11 @@ jobs:
       release: ${{ steps.release.outputs.release }}
       key: ${{ steps.release.outputs.key }}
       package: ${{ steps.release.outputs.package }}
-      source_repository: ${{ steps.release.outputs.source_repository }}
       source_ref: ${{ steps.release.outputs.source_ref }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Sync the upstream main branch
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main --jq .message
       - name: Check for an unpublished stable version
         id: release
         env:
@@ -64,7 +78,7 @@ jobs:
       - name: Check out the exact package source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          repository: ${{ needs.discover.outputs.source_repository }}
+          repository: huladabang/luci-theme-maofan
           ref: ${{ needs.discover.outputs.source_ref }}
           path: upstream-source
           persist-credentials: false
@@ -144,11 +158,8 @@ jobs:
           test -x "$root/usr/libexec/rpcd/maofan"
           test -f "$root/usr/share/maofan/collector.uc"
           sudo cmp "$root/usr/share/maofan/maofan-apk.pub.pem" "$GITHUB_WORKSPACE/packaging/immortalwrt/maofan-apk.pub.pem"
-          if [[ "$PACKAGE_VERSION" == 1.2.0-r4 ]]; then
-            sudo cmp "$root/usr/share/maofan/snapshot.uc" \
-              "$RUNNER_TEMP/$SDK/package/luci-maofan-bundle/files/usr/share/maofan/snapshot.uc"
-            sudo grep -Fq "'k10temp'" "$root/usr/share/maofan/snapshot.uc"
-          fi
+          sudo cmp "$root/usr/share/maofan/snapshot.uc" \
+            "$RUNNER_TEMP/$SDK/package/luci-maofan-bundle/files/usr/share/maofan/snapshot.uc"
           test -f "$root/etc/config/maofan"
           test "$(readlink "$root/etc/rc.d/S95maofan-collector")" = ../init.d/maofan-collector
           test -f "$root/etc/uci-defaults/30-luci-theme-maofan"
@@ -198,12 +209,7 @@ jobs:
             notes="$RUNNER_TEMP/maofan-release-notes.md"
             {
               printf '基于 [MaoFan %s](https://github.com/huladabang/luci-theme-maofan/releases/tag/%s)。\n\n' "$UPSTREAM_TAG" "$UPSTREAM_TAG"
-              if [[ "$PACKAGE_VERSION" == 1.2.0-r4 ]]; then
-                printf '修复 AMD 芯片温度显示，已在设备上进行验证。\n\n'
-                printf '本版更换了 APK 签名密钥，旧公钥无法验证新版。旧版主题内置旧公钥，请从本发布下载 openwrt-apk-20261207.pub.pem 和 APK，核对 SHA256SUMS，把新公钥放入 /etc/apk/keys/，执行 apk verify 后手动覆盖升级一次。升级成功后可继续使用主题在线升级。公钥 SHA-256：a4859a632985f63add22451bc29d8dd968ab5aeced70f2d8c57f9368874b7e18。\n'
-              else
-                printf '请先导入随包提供的公钥。仍使用 1.2.0-r3 或更早 APK 的用户，换钥后需先手动升级一次。\n'
-              fi
+              printf '请先导入随包提供的公钥。仍使用 1.2.0-r3 或更早 APK 的用户，换钥后需先手动升级一次。\n'
             } > "$notes"
             gh release create "$RELEASE_TAG" "$APK" "$PUBLIC_KEY" SHA256SUMS \
               --draft --target "$GITHUB_SHA" \
