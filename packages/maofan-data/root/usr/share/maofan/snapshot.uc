@@ -1776,6 +1776,41 @@ function clean_board_model(b) {
 	return length(host) ? host : (length(raw) ? raw : 'OpenWrt');
 }
 
+function detect_screen_settings() {
+	let vsz = trim(fs.readfile('/sys/class/graphics/fb0/virtual_size') ?? '');
+	let bpp = trim(fs.readfile('/sys/class/graphics/fb0/bits_per_pixel') ?? '');
+	if (vsz != '172,320' || bpp != '16')
+		return null;
+	if (!fs.access('/usr/libexec/maofan-screen', 'x'))
+		return null;
+	let en = (cfg.get('maofan_screen', 'main', 'enabled') ?? '1') != '0';
+	let br = int(cfg.get('maofan_screen', 'main', 'brightness') ?? '120') || 120;
+	let sl = int(cfg.get('maofan_screen', 'main', 'sleep_sec') ?? '0') || 0;
+	let pg = int(cfg.get('maofan_screen', 'main', 'default_page') ?? '0') || 0;
+	if (br < 5) br = 5;
+	if (br > 120) br = 120;
+	if (sl < 0) sl = 0;
+	if (pg < 0 || pg > 3) pg = 0;
+	let running = false;
+	for (let entry in fs.lsdir('/proc') ?? []) {
+		if (match(entry, /^[0-9]+$/) && fs.readlink('/proc/' + entry + '/exe') == '/usr/libexec/maofan-screen') {
+			running = true;
+			break;
+		}
+	}
+	return {
+		supported: true,
+		installed: true,
+		enabled: en,
+		running,
+		brightness: br,
+		sleep_sec: sl,
+		default_page: pg
+	};
+}
+
+let screen_settings = detect_screen_settings();
+
 let response = {
 	time: now,
 	uptime: info.uptime,
@@ -1868,6 +1903,7 @@ let response = {
 		brand_title: trim('' + (cfg.get('maofan', 'main', 'brand_title') ?? '')),
 		wallpaper_mode: lc(trim('' + (cfg.get('maofan', 'main', 'wallpaper_mode') ?? 'bing'))) || 'bing',
 		update_check: (cfg.get('maofan', 'main', 'update_check') ?? '1') != '0',
+		screen: screen_settings,
 		interfaces: map(
 			filter(wan_info.dump_list ?? [], item => item?.interface && item.interface != 'loopback'),
 			item => ({

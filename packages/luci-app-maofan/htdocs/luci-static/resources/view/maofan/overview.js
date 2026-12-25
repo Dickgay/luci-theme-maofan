@@ -42,7 +42,8 @@ var staticIpSave = rpc.declare({
 var settingsSave = rpc.declare({
 	object: 'maofan',
 	method: 'settings_save',
-	params: ['wan', 'nav_layout', 'temp_layout', 'brand_title', 'wallpaper_mode', 'update_check'],
+	params: ['wan', 'nav_layout', 'temp_layout', 'brand_title', 'wallpaper_mode', 'update_check',
+		'screen_enabled', 'screen_brightness', 'screen_sleep_sec', 'screen_default_page'],
 	expect: {}
 });
 
@@ -157,14 +158,21 @@ return view.extend({
 			},
 			settingsSave: function(opts) {
 				opts = opts || {};
-				return settingsSave(
+				var args = [
 					opts.wan != null ? String(opts.wan) : 'auto',
 					opts.nav_layout === 'top' ? 'top' : 'side',
 					opts.temp_layout === 'stack' ? 'stack' : 'grid',
 					opts.brand_title != null ? String(opts.brand_title) : '',
 					opts.wallpaper_mode != null ? String(opts.wallpaper_mode) : 'bing',
 					opts.update_check !== false
-				);
+				];
+				if (opts.screen_enabled !== undefined) {
+					args.push(!!opts.screen_enabled);
+					args.push(opts.screen_brightness != null ? Number(opts.screen_brightness) : 120);
+					args.push(opts.screen_sleep_sec != null ? Number(opts.screen_sleep_sec) : 0);
+					args.push(opts.screen_default_page != null ? Number(opts.screen_default_page) : 0);
+				}
+				return settingsSave.apply(null, args);
 			},
 			configExport: function() {
 				return configExport();

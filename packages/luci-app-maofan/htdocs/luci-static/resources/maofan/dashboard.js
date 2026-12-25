@@ -1396,6 +1396,82 @@ function mount(root, api) {
 			el('span', '', '开启静默版本更新提醒（每 24 小时检查一次）')
 		]);
 
+		/* Optional GL-VB7200BE 1.47" Screen controls (only visible when hardware + daemon detected) */
+		var hasScreenFeature = false;
+		var scEnableCheck = document.createElement('input');
+		scEnableCheck.type = 'checkbox';
+		scEnableCheck.className = 'mf-set-checkbox';
+		var scStatusBadge = el('span', 'mf-set-screen-badge', '运行中');
+		var scEnableLabel = add(el('label', 'mf-set-check-row mf-set-screen-toggle'), [
+			scEnableCheck,
+			el('span', 'mf-set-label', '启用 MaoFan 副屏接管')
+		]);
+		var scHead = add(el('div', 'mf-set-screen-head'), [scEnableLabel, scStatusBadge]);
+
+		var scPageSelect = el('select', 'mf-set-input mf-set-screen-select');
+		[
+			['0', '实时流量'],
+			['1', '上网状态'],
+			['2', '硬件监控'],
+			['3', '桌搭时钟']
+		].forEach(function(opt) {
+			var o = document.createElement('option');
+			o.value = opt[0];
+			o.textContent = opt[1];
+			scPageSelect.appendChild(o);
+		});
+
+		var scBrightSelect = el('select', 'mf-set-input mf-set-screen-select');
+		[
+			['120', '高 (100%)'],
+			['72', '中 (60%)'],
+			['30', '低 (25%)']
+		].forEach(function(opt) {
+			var o = document.createElement('option');
+			o.value = opt[0];
+			o.textContent = opt[1];
+			scBrightSelect.appendChild(o);
+		});
+
+		var scSleepSelect = el('select', 'mf-set-input mf-set-screen-select');
+		[
+			['0', '常亮'],
+			['60', '1 分钟'],
+			['300', '5 分钟'],
+			['600', '10 分钟'],
+			['1800', '30 分钟']
+		].forEach(function(opt) {
+			var o = document.createElement('option');
+			o.value = opt[0];
+			o.textContent = opt[1];
+			scSleepSelect.appendChild(o);
+		});
+
+		function makeMiniField(title, ctrl) {
+			var d = el('div', 'mf-set-screen-item');
+			d.appendChild(el('span', 'mf-set-screen-lbl', title));
+			d.appendChild(ctrl);
+			return d;
+		}
+
+		var scGrid = add(el('div', 'mf-set-screen-grid'), [
+			makeMiniField('默认首页', scPageSelect),
+			makeMiniField('屏幕亮度', scBrightSelect),
+			makeMiniField('自动息屏', scSleepSelect)
+		]);
+		var scHint = el('p', 'mf-set-hint', '关闭后自动恢复原厂屏幕；息屏后轻点屏幕任意位置唤醒。');
+		var scBox = add(el('div', 'mf-set-screen-box'), [scHead, scGrid, scHint]);
+		scBox.style.display = 'none';
+
+		function syncScreenControlsState() {
+			var on = !!scEnableCheck.checked;
+			scPageSelect.disabled = !on;
+			scBrightSelect.disabled = !on;
+			scSleepSelect.disabled = !on;
+			scGrid.classList.toggle('is-disabled', !on);
+		}
+		scEnableCheck.onchange = syncScreenControlsState;
+
 		var exportBtn = el('button', 'mf-set-link-btn', '下载备份');
 		exportBtn.type = 'button';
 		var importBtn = el('button', 'mf-set-link-btn', '从备份恢复');
@@ -1564,6 +1640,7 @@ function mount(root, api) {
 			makeField('温度显示方式', [tempSelect]),
 			makeField('自定义品牌标题', [brandInput]),
 			makeField('登录页壁纸模式', [wpSelect]),
+			scBox,
 			updLabel,
 			backupRow,
 			msgEl
@@ -1718,6 +1795,24 @@ function mount(root, api) {
 			var wm = st.wallpaper_mode || 'bing';
 			wpSelect.value = (wm === 'local' || wm === 'gradient') ? wm : 'bing';
 			updCheck.checked = st.update_check !== false;
+
+			var sc = st.screen;
+			hasScreenFeature = !!(sc && sc.installed);
+			if (hasScreenFeature) {
+				scBox.style.display = '';
+				scEnableCheck.checked = sc.enabled !== false;
+				scStatusBadge.className = 'mf-set-screen-badge ' + (sc.running ? 'is-on' : 'is-off');
+				setText(scStatusBadge, sc.running ? '副屏运行中' : '原厂屏幕');
+				var pg = String(sc.default_page != null ? sc.default_page : 0);
+				scPageSelect.value = (pg === '1' || pg === '2' || pg === '3') ? pg : '0';
+				var br = Number(sc.brightness != null ? sc.brightness : 120);
+				scBrightSelect.value = br <= 45 ? '30' : (br <= 90 ? '72' : '120');
+				var sl = String(sc.sleep_sec != null ? sc.sleep_sec : 0);
+				scSleepSelect.value = (['0', '60', '300', '600', '1800'].indexOf(sl) >= 0) ? sl : '0';
+				syncScreenControlsState();
+			} else {
+				scBox.style.display = 'none';
+			}
 		}
 
 		function applySettings(st) {
@@ -1761,14 +1856,21 @@ function mount(root, api) {
 			setText(saveBtn, '保存中…');
 			setMsg('', false);
 			try {
-				var res = await api.settingsSave({
+				var payload = {
 					wan: wanVal,
 					nav_layout: navSelect.value === 'top' ? 'top' : 'side',
 					temp_layout: tempSelect.value === 'stack' ? 'stack' : 'grid',
 					brand_title: String(brandInput.value || '').trim(),
 					wallpaper_mode: wpSelect.value || 'bing',
 					update_check: !!updCheck.checked
-				});
+				};
+				if (hasScreenFeature) {
+					payload.screen_enabled = !!scEnableCheck.checked;
+					payload.screen_brightness = Number(scBrightSelect.value || 120);
+					payload.screen_sleep_sec = Number(scSleepSelect.value || 0);
+					payload.screen_default_page = Number(scPageSelect.value || 0);
+				}
+				var res = await api.settingsSave(payload);
 				if (!res || res.ok === false)
 					throw Error((res && res.error) || '保存失败');
 				settingsEpoch++;
