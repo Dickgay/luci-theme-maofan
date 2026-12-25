@@ -217,11 +217,119 @@ static void draw_circle(float cx, float cy, float r, rgb_t c, uint8_t a) {
     }
 }
 
+static void draw_hollow_circle(float cx, float cy, float r, float stroke_w, rgb_t c, uint8_t a) {
+    float half_w = stroke_w * 0.5f;
+    int x0 = (int)floorf(cx - r - half_w - 1.0f);
+    int y0 = (int)floorf(cy - r - half_w - 1.0f);
+    int x1 = (int)ceilf(cx + r + half_w + 1.0f);
+    int y1 = (int)ceilf(cy + r + half_w + 1.0f);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > SCR_W) x1 = SCR_W;
+    if (y1 > SCR_H) y1 = SCR_H;
+    for (int py = y0; py < y1; py++) {
+        for (int px = x0; px < x1; px++) {
+            float dx = (px + 0.5f) - cx;
+            float dy = (py + 0.5f) - cy;
+            float d = fabsf(sqrtf(dx * dx + dy * dy) - r) - half_w;
+            if (d < 0.7f) {
+                float cov = clampf(0.5f - d, 0.0f, 1.0f);
+                blend_px(px, py, c, (uint8_t)(cov * a + 0.5f));
+            }
+        }
+    }
+}
+
 static void draw_hline(int x0, int x1, int y, rgb_t c, uint8_t a) {
     if ((unsigned)y >= SCR_H) return;
     if (x0 < 0) x0 = 0;
     if (x1 > SCR_W) x1 = SCR_W;
     for (int x = x0; x < x1; x++) blend_px(x, y, c, a);
+}
+
+static void draw_vline(int x, int y0, int y1, rgb_t c, uint8_t a) {
+    if ((unsigned)x >= SCR_W) return;
+    if (y0 < 0) y0 = 0;
+    if (y1 > SCR_H) y1 = SCR_H;
+    for (int y = y0; y < y1; y++) blend_px(x, y, c, a);
+}
+
+static void draw_aa_segment(float x0, float y0, float x1, float y1, float half_w, rgb_t c) {
+    int bx0 = (int)floorf((x0 < x1 ? x0 : x1) - half_w - 2.0f);
+    int by0 = (int)floorf((y0 < y1 ? y0 : y1) - half_w - 2.0f);
+    int bx1 = (int)ceilf((x0 > x1 ? x0 : x1) + half_w + 2.0f);
+    int by1 = (int)ceilf((y0 > y1 ? y0 : y1) + half_w + 2.0f);
+    if (bx0 < 0) bx0 = 0;
+    if (by0 < 0) by0 = 0;
+    if (bx1 > SCR_W) bx1 = SCR_W;
+    if (by1 > SCR_H) by1 = SCR_H;
+    float vx = x1 - x0, vy = y1 - y0;
+    float vlen2 = vx * vx + vy * vy;
+    for (int py = by0; py < by1; py++) {
+        for (int px = bx0; px < bx1; px++) {
+            float fx = px + 0.5f, fy = py + 0.5f;
+            float t = vlen2 > 1e-6f ? clampf(((fx - x0) * vx + (fy - y0) * vy) / vlen2, 0.0f, 1.0f) : 0.0f;
+            float dx = fx - (x0 + vx * t);
+            float dy = fy - (y0 + vy * t);
+            float d = sqrtf(dx * dx + dy * dy) - half_w;
+            if (d < 0.7f) {
+                float cov = clampf(0.5f - d, 0.0f, 1.0f);
+                blend_px(px, py, c, (uint8_t)(cov * 255.0f + 0.5f));
+            }
+        }
+    }
+}
+
+/* Frameless smooth dual-curve waveform (V5 Page 0: orange RX + sky-blue TX) */
+static void draw_dual_waveform(int x_left, int y_top, int w, int h,
+                               const float *rx_s, const float *tx_s, int n,
+                               rgb_t rx_c, rgb_t tx_c) {
+    if (n < 2 || w < 8 || h < 8) return;
+    float max_v = 12800.0f; /* 100 Kbps floor so idle stays calm */
+    for (int i = 0; i < n; i++) {
+        if (rx_s[i] > max_v) max_v = rx_s[i];
+        if (tx_s[i] > max_v) max_v = tx_s[i];
+    }
+    max_v *= 1.15f;
+
+    int x_right = x_left + w - 1;
+    int y_bot = y_top + h - 1;
+    float rx_x[HIST_LEN], rx_y[HIST_LEN], tx_y[HIST_LEN];
+    for (int i = 0; i < n; i++) {
+        rx_x[i] = x_left + (float)(x_right - x_left) * (float)i / (float)(n - 1);
+        float fr = clampf(rx_s[i] / max_v, 0.0f, 1.0f);
+        float ft = clampf(tx_s[i] / max_v, 0.0f, 1.0f);
+        rx_y[i] = (float)(y_bot - 4) - fr * (float)(h - 7);
+        tx_y[i] = (float)(y_bot - 2) - ft * (float)(h - 7);
+    }
+
+    /* Subtle area fills (download first, upload second) */
+    for (int layer = 0; layer < 2; layer++) {
+        const float *ys = layer == 0 ? rx_y : tx_y;
+        rgb_t col = layer == 0 ? rx_c : tx_c;
+        float top_alpha = layer == 0 ? 0.22f : 0.16f;
+        for (int px = x_left; px <= x_right; px++) {
+            float u = (float)(px - x_left) / (float)(x_right - x_left) * (float)(n - 1);
+            int idx = (int)u;
+            if (idx >= n - 1) idx = n - 2;
+            float frac = u - (float)idx;
+            float sy = ys[idx] + (ys[idx + 1] - ys[idx]) * frac;
+            int y_start = (int)floorf(sy);
+            if (y_start < y_top) y_start = y_top;
+            for (int py = y_start; py <= y_bot; py++) {
+                float depth = clampf((float)(py - sy) / (float)(y_bot - sy + 1.0f), 0.0f, 1.0f);
+                float alpha = top_alpha * (1.0f - depth * 0.92f);
+                if (py == y_start) alpha *= clampf((py + 1.0f) - sy, 0.0f, 1.0f);
+                if (alpha > 0.008f) blend_px(px, py, col, (uint8_t)(alpha * 255.0f + 0.5f));
+            }
+        }
+    }
+
+    /* Crisp anti-aliased curves on top */
+    for (int i = 0; i < n - 1; i++) {
+        draw_aa_segment(rx_x[i], rx_y[i], rx_x[i + 1], rx_y[i + 1], 1.0f, rx_c);
+        draw_aa_segment(rx_x[i], tx_y[i], rx_x[i + 1], tx_y[i + 1], 0.9f, tx_c);
+    }
 }
 
 /* Anti-aliased line segment clipped to an optional rounded rectangle */
@@ -510,10 +618,13 @@ typedef struct {
 
     /* Network / NAT */
     char nat_type[32];     /* full-cone, restricted, port-restricted, symmetric, open, unknown */
+    int ipv4_state;        /* 0=none, 1=private/intranet, 2=public */
+    bool has_ipv6;         /* true if any non-lo global unicast 2000::/3 IPv6 exists */
     float gw_latency_ms;   /* <0 if unavailable */
     int hw_offload;        /* 0=off, 1=sw, 2=hw */
     int fullcone;          /* 0=off, 1=on */
     char tcp_cc[24];       /* cubic, bbr, reno */
+    uint64_t uptime_sec;   /* system uptime from /proc/uptime */
 
     /* Hardware */
     int cpu_cores;
@@ -818,13 +929,68 @@ static void poll_daily_json(mf_state_t *st) {
     free(buf);
 }
 
+static bool is_public_ipv4(const char *ip) {
+    unsigned int a = 0, b = 0, c = 0, d = 0;
+    if (!ip || sscanf(ip, "%u.%u.%u.%u", &a, &b, &c, &d) != 4) return false;
+    if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+    if (a == 0 || a == 10 || a == 127 || a >= 224) return false;
+    if (a == 100 && b >= 64 && b <= 127) return false; /* CGNAT */
+    if (a == 169 && b == 254) return false;
+    if (a == 172 && b >= 16 && b <= 31) return false;
+    if (a == 192 && b == 168) return false;
+    if (a == 192 && b == 0 && c == 2) return false;
+    if (a == 198 && (b == 18 || b == 19)) return false;
+    return true;
+}
+
 static void poll_nat_json(mf_state_t *st) {
+    char wan_ip[48] = "";
+    char pub_ip[48] = "";
     char *buf = read_file_buf("/tmp/maofan-nat.json", 16384, NULL);
-    if (!buf) return;
-    if (!json_get_str(buf, "type", st->nat_type, sizeof(st->nat_type))) {
-        strcpy(st->nat_type, "unknown");
+    if (buf) {
+        if (!json_get_str(buf, "type", st->nat_type, sizeof(st->nat_type))) {
+            strcpy(st->nat_type, "unknown");
+        }
+        json_get_str(buf, "wan_ip", wan_ip, sizeof(wan_ip));
+        json_get_str(buf, "public_ip", pub_ip, sizeof(pub_ip));
+        free(buf);
     }
-    free(buf);
+
+    if (!st->wan_up) {
+        st->ipv4_state = 0;
+    } else if (wan_ip[0] && is_public_ipv4(wan_ip) && (!pub_ip[0] || strcmp(wan_ip, pub_ip) == 0)) {
+        st->ipv4_state = 2; /* public IPv4 */
+    } else {
+        st->ipv4_state = 1; /* private / CGNAT IPv4 */
+    }
+
+    /* Check global unicast IPv6 (2000::/3, scope=00) from /proc/net/if_inet6 */
+    st->has_ipv6 = false;
+    FILE *fp = fopen("/proc/net/if_inet6", "r");
+    if (fp) {
+        char line[160];
+        while (fgets(line, sizeof(line), fp)) {
+            char hex[40], dev[32];
+            unsigned int idx = 0, plen = 0, scope = 0, flags = 0;
+            if (sscanf(line, "%39s %x %x %x %x %31s", hex, &idx, &plen, &scope, &flags, dev) == 6) {
+                if (scope == 0 && strcmp(dev, "lo") != 0 && (hex[0] == '2' || hex[0] == '3')) {
+                    st->has_ipv6 = true;
+                    break;
+                }
+            }
+        }
+        fclose(fp);
+    }
+
+    /* System uptime from /proc/uptime */
+    fp = fopen("/proc/uptime", "r");
+    if (fp) {
+        double up = 0.0;
+        if (fscanf(fp, "%lf", &up) == 1 && up > 0.0) {
+            st->uptime_sec = (uint64_t)up;
+        }
+        fclose(fp);
+    }
 }
 
 static void poll_cpu_mem_flash_temp(mf_state_t *st) {
@@ -1025,344 +1191,399 @@ static void poll_all(mf_state_t *st, bool force_slow) {
  * Formatting Helpers
  * ========================================================================= */
 
-static void format_rate(float bps, char *num_out, size_t nsz, const char **unit_out) {
-    if (bps < 0.0f) bps = 0.0f;
-    if (bps >= 1024.0f * 1024.0f * 1024.0f) {
-        float v = bps / (1024.0f * 1024.0f * 1024.0f);
+static void format_rate_bits(float bytes_per_sec, char *num_out, size_t nsz, const char **unit_out) {
+    float bits = bytes_per_sec > 0.0f ? bytes_per_sec * 8.0f : 0.0f;
+    if (bits >= 1000.0f * 1000.0f * 1000.0f) {
+        float v = bits / (1000.0f * 1000.0f * 1000.0f);
         snprintf(num_out, nsz, v >= 10.0f ? "%.1f" : "%.2f", v);
-        *unit_out = "GB/s";
-    } else if (bps >= 1024.0f * 1024.0f) {
-        float v = bps / (1024.0f * 1024.0f);
+        *unit_out = "Gbps";
+    } else if (bits >= 1000.0f * 1000.0f) {
+        float v = bits / (1000.0f * 1000.0f);
         if (v >= 100.0f) snprintf(num_out, nsz, "%.0f", v);
-        else if (v >= 10.0f) snprintf(num_out, nsz, "%.1f", v);
-        else snprintf(num_out, nsz, "%.2f", v);
-        *unit_out = "MB/s";
-    } else if (bps >= 1024.0f) {
-        float v = bps / 1024.0f;
-        if (v >= 100.0f) snprintf(num_out, nsz, "%.0f", v);
-        else if (v >= 10.0f) snprintf(num_out, nsz, "%.1f", v);
         else snprintf(num_out, nsz, "%.1f", v);
-        *unit_out = "KB/s";
+        *unit_out = "Mbps";
+    } else if (bits >= 1000.0f) {
+        float v = bits / 1000.0f;
+        if (v >= 100.0f) snprintf(num_out, nsz, "%.0f", v);
+        else snprintf(num_out, nsz, "%.1f", v);
+        *unit_out = "Kbps";
     } else {
-        snprintf(num_out, nsz, "%.0f", bps);
-        *unit_out = "B/s";
+        snprintf(num_out, nsz, "%.0f", bits);
+        *unit_out = "bps";
     }
 }
 
-static void format_bytes(uint64_t b, char *out, size_t sz) {
+static void format_bytes_short(uint64_t b, char *out, size_t sz) {
     double v = (double)b;
     if (v >= 1024.0 * 1024.0 * 1024.0 * 1024.0) {
-        snprintf(out, sz, "%.2f TB", v / (1024.0 * 1024.0 * 1024.0 * 1024.0));
+        snprintf(out, sz, "%.2fT", v / (1024.0 * 1024.0 * 1024.0 * 1024.0));
     } else if (v >= 1024.0 * 1024.0 * 1024.0) {
         double g = v / (1024.0 * 1024.0 * 1024.0);
-        snprintf(out, sz, g >= 100.0 ? "%.1f GB" : "%.2f GB", g);
+        snprintf(out, sz, g >= 100.0 ? "%.1fG" : "%.2fG", g);
     } else if (v >= 1024.0 * 1024.0) {
         double m = v / (1024.0 * 1024.0);
-        snprintf(out, sz, m >= 100.0 ? "%.0f MB" : "%.1f MB", m);
+        snprintf(out, sz, m >= 100.0 ? "%.0fM" : "%.1fM", m);
     } else if (v >= 1024.0) {
-        snprintf(out, sz, "%.0f KB", v / 1024.0);
+        snprintf(out, sz, "%.0fK", v / 1024.0);
     } else {
-        snprintf(out, sz, "%llu B", (unsigned long long)b);
+        snprintf(out, sz, "%lluB", (unsigned long long)b);
+    }
+}
+
+static void format_uptime(uint64_t sec, char *out, size_t sz) {
+    uint64_t days = sec / 86400ULL;
+    uint64_t hrs = (sec % 86400ULL) / 3600ULL;
+    uint64_t mins = (sec % 3600ULL) / 60ULL;
+    if (days > 0) {
+        snprintf(out, sz, "%llu天 %llu小时", (unsigned long long)days, (unsigned long long)hrs);
+    } else if (hrs > 0) {
+        snprintf(out, sz, "%llu小时 %llu分", (unsigned long long)hrs, (unsigned long long)mins);
+    } else {
+        snprintf(out, sz, "%llu分钟", (unsigned long long)(mins > 0 ? mins : 1));
     }
 }
 
 /* =========================================================================
- * UI Rendering — MaoFan Screen V4.1 (172x320 High-Legibility IPS Tuned)
+ * UI Rendering — MaoFan Screen V5 (172x320 Minimalist Black-on-Black IPS)
  * ========================================================================= */
 
-static void draw_header(rgb_t cat_color, const char *title) {
-    draw_icon(&icon_cat_sm, 6, 7, cat_color, 255);
-    draw_text(&font_15, 26, 21, title, RGB(255, 255, 255));
+static void draw_v5_header(const char *title, rgb_t color) {
+    draw_text(&font_14, 12, 24, title, color);
+    draw_hline(12, 160, 34, RGB(29, 35, 46), 255);
 }
 
 static void draw_page_dots(int active_page) {
-    /* 15px active pill + 3x 5px dots, 6px gap -> total 48px, centered at x=86 */
-    int x = 62;
-    int y = 304;
+    /* 4 centered crisp dots (4px diam, 9px pitch -> 31px span centered at x=86) */
+    float x = 72.5f;
+    float y = 309.0f;
     for (int i = 0; i < NUM_PAGES; i++) {
         if (i == active_page) {
-            draw_rrect(x, y, 15, 5, 2.5f, RGB(255, 255, 255), false, RGB(0, 0, 0));
-            x += 21;
+            draw_circle(x, y, 2.3f, RGB(226, 232, 240), 255);
         } else {
-            draw_rrect(x, y, 5, 5, 2.5f, RGB(90, 106, 130), false, RGB(0, 0, 0));
-            x += 11;
+            draw_circle(x, y, 2.0f, RGB(59, 68, 84), 255);
         }
+        x += 9.0f;
     }
 }
 
-/* Page 0: 实时流量 (Upload top + Download bottom, symmetrical 162px cards + integrated waves) */
+/* Page 0: 实时流量 (Download top orange + Upload sky-blue + Dual Wave + Today & Clients) */
 static void render_page_traffic(const mf_state_t *st, const struct tm *tm_now) {
+    (void)tm_now;
     fb_clear(RGB(0, 0, 0));
-    draw_header(RGB(251, 146, 60), "实时流量");
-
-    char hm[8];
-    snprintf(hm, sizeof(hm), "%02d:%02d", tm_now->tm_hour, tm_now->tm_min);
-    draw_text_right(&font_13, 166, 20, hm, RGB(203, 213, 225));
+    draw_v5_header("实时流量", RGB(241, 245, 249));
 
     char num[16];
-    const char *unit = "KB/s";
+    const char *unit = "Mbps";
 
-    /* Upload Card (TOP, Sky Blue #38bdf8) */
-    draw_rrect_grad(5, 33, 162, 106, 14.0f,
-                    RGB(10, 20, 34), RGB(7, 12, 20),
-                    true, RGB(56, 189, 248), 96);
-    format_rate(st->tx_bps, num, sizeof(num), &unit);
-    draw_text(&font_15, 14, 54, "↑ 上传", RGB(56, 189, 248));
-    draw_text_right(&font_15, 158, 54, unit, RGB(203, 213, 225));
-    draw_text(&font_34, 14, 93, num, RGB(255, 255, 255));
-    draw_card_waveform(5, 33, 162, 106, 14.0f, 102, st->tx_hist, HIST_LEN, RGB(56, 189, 248));
+    /* Download (TOP, MaoFan Orange #fb923c) */
+    draw_text(&font_13, 12, 56, "↓", RGB(251, 146, 60));
+    draw_text(&font_13, 24, 56, "下载", RGB(148, 163, 184));
+    format_rate_bits(st->rx_bps, num, sizeof(num), &unit);
+    draw_text(&font_34, 12, 92, num, RGB(251, 146, 60));
+    int nw = measure_text(&font_34, num);
+    draw_text(&font_13, 12 + nw + 5, 91, unit, RGB(100, 116, 139));
 
-    /* Download Card (BOTTOM, MaoFan Orange #fb923c) */
-    draw_rrect_grad(5, 146, 162, 106, 14.0f,
-                    RGB(25, 16, 10), RGB(14, 10, 8),
-                    true, RGB(251, 146, 60), 102);
-    format_rate(st->rx_bps, num, sizeof(num), &unit);
-    draw_text(&font_15, 14, 167, "↓ 下载", RGB(251, 146, 60));
-    draw_text_right(&font_15, 158, 167, unit, RGB(203, 213, 225));
-    draw_text(&font_34, 14, 206, num, RGB(255, 255, 255));
-    draw_card_waveform(5, 146, 162, 106, 14.0f, 215, st->rx_hist, HIST_LEN, RGB(251, 146, 60));
+    /* Upload (BELOW, Sky Blue #38bdf8) */
+    draw_text(&font_13, 12, 120, "↑", RGB(56, 189, 248));
+    draw_text(&font_13, 24, 120, "上传", RGB(148, 163, 184));
+    format_rate_bits(st->tx_bps, num, sizeof(num), &unit);
+    draw_text(&font_34, 12, 156, num, RGB(56, 189, 248));
+    nw = measure_text(&font_34, num);
+    draw_text(&font_13, 12 + nw + 5, 155, unit, RGB(100, 116, 139));
 
-    /* Today Total Pill */
-    draw_rrect(5, 259, 162, 36, 12.0f, RGB(12, 17, 26), true, RGB(40, 52, 72));
-    draw_text(&font_15, 14, 283, "今日流量", RGB(203, 213, 225));
-    char today_str[24];
-    format_bytes(st->today_bytes, today_str, sizeof(today_str));
-    draw_text_right(&font_15, 158, 283, today_str, RGB(255, 255, 255));
+    /* Mid hairline + Frameless Dual Waveform */
+    draw_hline(12, 160, 173, RGB(29, 35, 46), 255);
+    draw_dual_waveform(12, 184, 148, 82, st->rx_hist, st->tx_hist, HIST_LEN,
+                       RGB(251, 146, 60), RGB(56, 189, 248));
+
+    /* Footer: Today Total + Online Clients */
+    char today_s[24], cli_s[24];
+    char bstr[16];
+    format_bytes_short(st->today_bytes, bstr, sizeof(bstr));
+    snprintf(today_s, sizeof(today_s), "今日 %s", bstr);
+    snprintf(cli_s, sizeof(cli_s), "%d 台在线", st->online_clients);
+    draw_text(&font_13, 12, 291, today_s, RGB(148, 163, 184));
+    draw_text_right(&font_13, 160, 291, cli_s, RGB(148, 163, 184));
 
     draw_page_dots(0);
 }
 
-/* Page 1: 上网状态 (NAT Hero + Gateway Latency + 3-Row Engine Card) */
+/* Page 1: 网络状态 (Scheme B Centered Hero NAT + IPv4/IPv6 Dual Status + 4 Wireframe Rows) */
 static void render_page_network(const mf_state_t *st) {
     fb_clear(RGB(0, 0, 0));
+    draw_v5_header("网络状态", RGB(241, 245, 249));
 
-    rgb_t cat_c = st->wan_up ? RGB(52, 211, 153) : RGB(248, 113, 113);
-    draw_header(cat_c, "上网状态");
-
-    const char *st_lbl = st->wan_up ? "在线" : "离线";
-    int w_st = measure_text(&font_13, st_lbl);
-    draw_circle((float)(166 - w_st - 7), 15.5f, 3.4f, cat_c, 255);
-    draw_text_right(&font_13, 166, 20, st_lbl, cat_c);
-
-    /* NAT Hero Card styling */
     const char *nat_big = "未检测";
     const char *nat_sub = "暂未检测";
+    bool show_dot = false;
     rgb_t accent = RGB(148, 163, 184);
-    rgb_t base_c = RGB(12, 17, 26);
-    rgb_t glow_c = RGB(45, 58, 78);
 
-    if (strcmp(st->nat_type, "full-cone") == 0) {
+    if (!st->wan_up) {
+        nat_big = "离线";
+        nat_sub = "网络未连接";
+        accent = RGB(248, 113, 113);
+        show_dot = true;
+    } else if (strcmp(st->nat_type, "full-cone") == 0) {
         nat_big = "NAT 1";
         nat_sub = "全锥形 · 状态极佳";
         accent = RGB(52, 211, 153);
-        base_c = RGB(8, 22, 18);
-        glow_c = RGB(22, 105, 76);
+        show_dot = true;
     } else if (strcmp(st->nat_type, "open") == 0) {
         nat_big = "公网";
-        nat_sub = "公网直连 · 极佳";
+        nat_sub = "公网直连 · 状态极佳";
         accent = RGB(52, 211, 153);
-        base_c = RGB(8, 22, 18);
-        glow_c = RGB(22, 105, 76);
+        show_dot = true;
     } else if (strcmp(st->nat_type, "restricted") == 0) {
         nat_big = "NAT 2";
-        nat_sub = "受限锥形 · 可用";
+        nat_sub = "受限锥形 · 良好";
         accent = RGB(56, 189, 248);
-        base_c = RGB(8, 18, 30);
-        glow_c = RGB(24, 82, 124);
+        show_dot = true;
     } else if (strcmp(st->nat_type, "port-restricted") == 0) {
         nat_big = "NAT 3";
-        nat_sub = "端口受限 · 受限";
+        nat_sub = "端口受限 · 一般";
         accent = RGB(251, 191, 36);
-        base_c = RGB(24, 18, 8);
-        glow_c = RGB(108, 76, 18);
+        show_dot = true;
     } else if (strcmp(st->nat_type, "symmetric") == 0) {
         nat_big = "NAT 4";
-        nat_sub = "对称类型 · 受限";
+        nat_sub = "对称网络 · 受限";
         accent = RGB(248, 113, 113);
-        base_c = RGB(26, 10, 12);
-        glow_c = RGB(114, 34, 38);
+        show_dot = true;
     }
 
-    draw_rrect_glow(5, 33, 162, 104, 14.0f,
-                    base_c, glow_c, 0.85f,
-                    86.0f, 36.0f, 112.0f,
-                    accent, 125);
+    /* Centered Hero NAT + signature status dot */
+    int bw = measure_text(&font_38, nat_big);
+    int total_w = bw + (show_dot ? 10 : 0);
+    int bx = 86 - total_w / 2;
+    draw_text(&font_38, bx, 82, nat_big, accent);
+    if (show_dot) {
+        draw_circle((float)(bx + bw + 6), 79.0f, 3.2f, accent, 255);
+    }
 
-    draw_text_center(&font_13, 86, 55, "NAT 类型", lerp_rgb(accent, RGB(255, 255, 255), 0.40f));
-    draw_text_center(&font_36, 86, 96, nat_big, accent);
-    draw_text_center(&font_13, 86, 123, nat_sub, RGB(241, 245, 249));
+    /* Subtitle */
+    draw_text_center(&font_13, 86, 105, nat_sub, RGB(203, 213, 225));
 
-    /* Gateway Latency Card */
-    draw_rrect(5, 144, 162, 43, 12.0f, RGB(12, 17, 26), true, RGB(40, 52, 72));
-    draw_text(&font_15, 14, 171, "网关延迟", RGB(203, 213, 225));
+    /* Centered Dual Status Row: IPv4 | IPv6 */
+    const char *v4_lbl = st->ipv4_state == 2 ? "公网 IPv4" : (st->ipv4_state == 1 ? "内网 IPv4" : "无 IPv4");
+    const char *v6_lbl = st->has_ipv6 ? "IPv6" : "无 IPv6";
+    rgb_t v4_txt = st->ipv4_state > 0 ? RGB(148, 163, 184) : RGB(100, 116, 139);
+    rgb_t v6_txt = st->has_ipv6 ? RGB(148, 163, 184) : RGB(100, 116, 139);
+
+    int w_v4 = 10 + measure_text(&font_13, v4_lbl);
+    int w_v6 = 10 + measure_text(&font_13, v6_lbl);
+    int gap_div = 14; /* 7px + 1px + 6px */
+    int row_w = w_v4 + gap_div + w_v6;
+    int rx0 = 86 - row_w / 2;
+    int cy_dot = 126;
+
+    if (st->ipv4_state == 2) {
+        draw_circle((float)(rx0 + 3), (float)cy_dot, 2.8f, RGB(52, 211, 153), 255);
+    } else if (st->ipv4_state == 1) {
+        draw_circle((float)(rx0 + 3), (float)cy_dot, 2.8f, RGB(251, 191, 36), 255);
+    } else {
+        draw_hollow_circle((float)(rx0 + 3), (float)cy_dot, 2.6f, 1.15f, RGB(71, 85, 105), 255);
+    }
+    draw_text(&font_13, rx0 + 10, 130, v4_lbl, v4_txt);
+
+    int div_x = rx0 + w_v4 + 7;
+    draw_vline(div_x, 121, 132, RGB(38, 47, 61), 255);
+
+    int x_v6 = div_x + 7;
+    if (st->has_ipv6) {
+        draw_circle((float)(x_v6 + 3), (float)cy_dot, 2.8f, RGB(56, 189, 248), 255);
+    } else {
+        draw_hollow_circle((float)(x_v6 + 3), (float)cy_dot, 2.6f, 1.15f, RGB(71, 85, 105), 255);
+    }
+    draw_text(&font_13, x_v6 + 10, 130, v6_lbl, v6_txt);
+
+    /* Divider below NAT hero */
+    draw_hline(12, 160, 148, RGB(29, 35, 46), 255);
+
+    /* 4 Clean Info Rows */
+    rgb_t ic_c = RGB(124, 135, 152);
+    rgb_t lbl_c = RGB(139, 149, 165);
+    rgb_t val_c = RGB(226, 232, 240);
+    rgb_t sep_c = RGB(22, 27, 36);
+
+    /* Row 1: 网关延迟 */
+    draw_icon(&icon_route, 12, 163, ic_c, 255);
+    draw_text(&font_13, 31, 175, "网关延迟", lbl_c);
     if (st->gw_latency_ms >= 0.0f) {
         char lat[20];
         if (st->gw_latency_ms >= 100.0f) snprintf(lat, sizeof(lat), "%.0f ms", st->gw_latency_ms);
         else snprintf(lat, sizeof(lat), "%.1f ms", st->gw_latency_ms);
         rgb_t lc = st->gw_latency_ms < 30.0f ? RGB(52, 211, 153) :
                    (st->gw_latency_ms < 100.0f ? RGB(251, 191, 36) : RGB(248, 113, 113));
-        draw_text_right(&font_20, 158, 173, lat, lc);
+        draw_text_right(&font_13, 160, 175, lat, lc);
     } else {
-        draw_text_right(&font_20, 158, 173, "-", RGB(148, 163, 184));
+        draw_text_right(&font_13, 160, 175, "-", RGB(100, 116, 139));
     }
+    draw_hline(12, 160, 188, sep_c, 255);
 
-    /* 3-Row Engine Card */
-    draw_rrect(5, 194, 162, 102, 14.0f, RGB(12, 17, 26), true, RGB(40, 52, 72));
-    draw_hline(14, 158, 228, RGB(34, 45, 64), 255);
-    draw_hline(14, 158, 262, RGB(34, 45, 64), 255);
+    /* Row 2: 流量加速 */
+    draw_icon(&icon_bolt, 12, 199, ic_c, 255);
+    draw_text(&font_13, 31, 211, "流量加速", lbl_c);
+    const char *hw_s = st->hw_offload == 2 ? "硬件加速" : (st->hw_offload == 1 ? "软件卸载" : "未开启");
+    draw_text_right(&font_13, 160, 211, hw_s, st->hw_offload > 0 ? val_c : RGB(100, 116, 139));
+    draw_hline(12, 160, 224, sep_c, 255);
 
-    /* Row 1: Hardware Offload */
-    rgb_t hw_c = st->hw_offload == 2 ? RGB(52, 211, 153) :
-                 (st->hw_offload == 1 ? RGB(56, 189, 248) : RGB(148, 163, 184));
-    const char *hw_s = st->hw_offload == 2 ? "开启" : (st->hw_offload == 1 ? "软件" : "关闭");
-    draw_circle(17.0f, 211.0f, 3.0f, hw_c, 255);
-    draw_text(&font_15, 25, 216, "硬件加速", RGB(241, 245, 249));
-    draw_text_right(&font_15, 158, 216, hw_s, hw_c);
+    /* Row 3: 拥塞控制 */
+    draw_icon(&icon_gauge, 12, 235, ic_c, 255);
+    draw_text(&font_13, 31, 247, "拥塞控制", lbl_c);
+    draw_text_right(&font_13, 160, 247, st->tcp_cc[0] ? st->tcp_cc : "-", val_c);
+    draw_hline(12, 160, 260, sep_c, 255);
 
-    /* Row 2: FullCone */
-    rgb_t fc_c = st->fullcone ? RGB(52, 211, 153) : RGB(148, 163, 184);
-    draw_circle(17.0f, 245.0f, 3.0f, fc_c, 255);
-    draw_text(&font_15, 25, 250, "FullCone", RGB(241, 245, 249));
-    draw_text_right(&font_15, 158, 250, st->fullcone ? "开启" : "关闭", fc_c);
-
-    /* Row 3: Congestion Control */
-    rgb_t cc_c = RGB(203, 213, 225);
-    if (strcmp(st->tcp_cc, "BBR") == 0) cc_c = RGB(52, 211, 153);
-    else if (strcmp(st->tcp_cc, "CUBIC") == 0) cc_c = RGB(56, 189, 248);
-    draw_circle(17.0f, 279.0f, 3.0f, cc_c, 255);
-    draw_text(&font_15, 25, 284, "拥塞算法", RGB(241, 245, 249));
-    draw_text_right(&font_15, 158, 284, st->tcp_cc[0] ? st->tcp_cc : "-", cc_c);
+    /* Row 4: 运行时长 */
+    draw_icon(&icon_clock, 12, 271, ic_c, 255);
+    draw_text(&font_13, 31, 283, "运行时长", lbl_c);
+    char up_s[32];
+    format_uptime(st->uptime_sec, up_s, sizeof(up_s));
+    draw_text_right(&font_13, 160, 283, up_s, val_c);
 
     draw_page_dots(1);
 }
 
-/* Page 2: 硬件监控 (CPU/Memory/Flash 3 Bars + CPU/Wi-Fi Dual Thermal Rings) */
-static void draw_bar_row(int y_base, const char *label, int pct, rgb_t color) {
-    char pstr[12];
-    snprintf(pstr, sizeof(pstr), "%d%%", pct);
-    draw_text(&font_15, 14, y_base, label, RGB(241, 245, 249));
-    draw_text_right(&font_20, 158, y_base + 1, pstr, color);
-
-    int bx = 14, by = y_base + 9, bw = 144, bh = 8;
-    draw_rrect(bx, by, bw, bh, 4.0f, RGB(28, 38, 56), false, RGB(0, 0, 0));
-    int fw = (bw * pct + 50) / 100;
-    if (pct > 0 && fw < 10) fw = 10;
-    if (fw > bw) fw = bw;
-    if (fw > 0) {
-        draw_rrect(bx, by, fw, bh, 4.0f, color, false, RGB(0, 0, 0));
-    }
-}
-
-static void draw_temp_ring(float cx, float cy, int temp, const char *label) {
+/* Page 2: 硬件状态 (Dual Thermal Rings + 3 LED Dot-Matrix Segmented Bars) */
+static void draw_v5_temp_ring(float cx, float cy, int temp, const char *label) {
     rgb_t c_start = RGB(245, 158, 11);
     rgb_t c_end   = RGB(251, 146, 60);
-    rgb_t c_txt   = RGB(253, 176, 78);
+    rgb_t c_txt   = RGB(251, 146, 60);
     float frac = 0.0f;
 
     if (temp > 0) {
         frac = clampf((float)(temp - 20) / 70.0f, 0.08f, 1.0f);
-        if (temp < 48) {
+        if (temp < 45) {
             c_start = RGB(52, 211, 153);
             c_end   = RGB(45, 212, 191);
             c_txt   = RGB(52, 211, 153);
-        } else if (temp >= 68) {
+        } else if (temp >= 70) {
             c_start = RGB(251, 146, 60);
             c_end   = RGB(239, 68, 68);
             c_txt   = RGB(248, 113, 113);
         }
     }
 
-    draw_arc_gauge(cx, cy, 29.5f, 6.5f, frac, RGB(34, 45, 64), c_start, c_end);
+    draw_arc_gauge(cx, cy, 26.0f, 5.5f, frac, RGB(40, 47, 59), c_start, c_end);
 
     if (temp > 0) {
         char tstr[12];
         snprintf(tstr, sizeof(tstr), "%d°", temp);
-        draw_text_center(&font_20, (int)cx + 2, (int)cy + 3, tstr, c_txt);
+        draw_text_center(&font_18, (int)cx + 2, (int)cy + 5, tstr, c_txt);
     } else {
-        draw_text_center(&font_20, (int)cx, (int)cy + 3, "-", RGB(148, 163, 184));
+        draw_text_center(&font_18, (int)cx, (int)cy + 5, "-", RGB(148, 163, 184));
     }
-    draw_text_center(&font_13, (int)cx, (int)cy + 22, label, RGB(203, 213, 225));
+    draw_text_center(&font_13, (int)cx, (int)cy + 34, label, RGB(148, 163, 184));
+}
+
+static void draw_led_bar_row(int y_top, const mf_icon_t *ic, const char *label, int pct, bool show_sep) {
+    rgb_t ic_c = RGB(124, 135, 152);
+    rgb_t lbl_c = RGB(148, 163, 184);
+    rgb_t val_c = RGB(226, 232, 240);
+    rgb_t lit_c = pct >= 90 ? RGB(248, 113, 113) : (pct >= 80 ? RGB(251, 191, 36) : RGB(56, 189, 248));
+    rgb_t dim_c = RGB(35, 42, 54);
+
+    draw_icon(ic, 12, y_top, ic_c, 255);
+    draw_text(&font_13, 31, y_top + 12, label, lbl_c);
+    char pstr[12];
+    snprintf(pstr, sizeof(pstr), "%d%%", pct);
+    draw_text_right(&font_13, 160, y_top + 12, pstr, val_c);
+
+    /* 29 crisp vertical LED segments across x=12..155 (3px wide, 2px gap, 7px tall) */
+    const int total_segs = 29;
+    int lit_segs = (pct * total_segs + 50) / 100;
+    if (pct > 0 && lit_segs < 1) lit_segs = 1;
+    if (lit_segs > total_segs) lit_segs = total_segs;
+
+    int by = y_top + 20;
+    for (int i = 0; i < total_segs; i++) {
+        int sx = 12 + i * 5;
+        rgb_t c = (i < lit_segs) ? lit_c : dim_c;
+        for (int py = by; py < by + 7; py++) {
+            for (int px = sx; px < sx + 3; px++) {
+                blend_px(px, py, c, 255);
+            }
+        }
+    }
+
+    if (show_sep) {
+        draw_hline(12, 160, y_top + 37, RGB(22, 27, 36), 255);
+    }
 }
 
 static void render_page_hardware(const mf_state_t *st) {
     fb_clear(RGB(0, 0, 0));
-    draw_header(RGB(251, 146, 60), "硬件监控");
+    draw_v5_header("硬件状态", RGB(241, 245, 249));
 
-    char cores[16];
-    snprintf(cores, sizeof(cores), "%d核", st->cpu_cores > 0 ? st->cpu_cores : 3);
-    draw_text_right(&font_13, 166, 20, cores, RGB(203, 213, 225));
+    /* Top: Dual Circular Thermal Rings */
+    draw_v5_temp_ring(49.0f,  84.0f, st->cpu_temp,  "CPU");
+    draw_v5_temp_ring(123.0f, 84.0f, st->wifi_temp, "Wi-Fi");
 
-    /* Top Card: 3 Resource Bars */
-    draw_rrect(5, 34, 162, 132, 14.0f, RGB(12, 17, 26), true, RGB(40, 52, 72));
-    draw_bar_row(57,  "CPU",  st->cpu_pct,   RGB(56, 189, 248));
-    draw_bar_row(98,  "内存", st->mem_pct,   RGB(52, 211, 153));
-    draw_bar_row(139, "闪存", st->flash_pct, RGB(192, 132, 252));
+    draw_hline(12, 160, 134, RGB(29, 35, 46), 255);
 
-    /* Bottom Card: Dual Circular Thermal Rings */
-    draw_rrect(5, 172, 162, 124, 14.0f, RGB(12, 17, 26), true, RGB(40, 52, 72));
-    draw_text_center(&font_13, 86, 192, "实时温度", RGB(203, 213, 225));
-    draw_temp_ring(46.0f,  245.0f, st->cpu_temp,  "CPU");
-    draw_temp_ring(126.0f, 245.0f, st->wifi_temp, "Wi-Fi");
+    /* Bottom: 3 LED Dot-Matrix Resource Rows */
+    draw_led_bar_row(152, &icon_cpu,  "CPU",  st->cpu_pct,   true);
+    draw_led_bar_row(201, &icon_mem,  "内存", st->mem_pct,   true);
+    draw_led_bar_row(250, &icon_disk, "存储", st->flash_pct, false);
 
     draw_page_dots(2);
 }
 
-/* Page 3: MaoFan 桌搭时钟 & 触控控制 */
+/* Page 3: 云帆 V7 桌搭时钟 (Authentic Pure White MaoFan Cat Logo + Stacked 09/52. + Minimal Controls) */
 static void render_page_desk(const mf_state_t *st, const struct tm *tm_now,
                              int brightness_pct, bool flash_brightness) {
     fb_clear(RGB(0, 0, 0));
-    draw_header(RGB(251, 146, 60), "MaoFan");
-    draw_text_right(&font_13, 166, 20, "云帆 V7", RGB(203, 213, 225));
+    draw_v5_header("云帆 V7", RGB(148, 163, 184));
 
-    /* Glowing Cat Emblem Box (larger 62x62 centerpiece) */
-    draw_rrect_glow(55, 42, 62, 62, 16.0f,
-                    RGB(26, 16, 10), RGB(132, 60, 18), 0.78f,
-                    86.0f, 73.0f, 46.0f,
-                    RGB(251, 146, 60), 155);
-    draw_icon(&icon_cat_lg, 66, 51, RGB(251, 146, 60), 255);
+    /* Authentic MaoFan Cat Logo in pure crisp white */
+    draw_icon(&icon_cat_desk, 69, 48, RGB(241, 245, 249), 255);
 
-    /* Big Clock HH:MM */
-    char hm[8];
-    snprintf(hm, sizeof(hm), "%02d:%02d", tm_now->tm_hour, tm_now->tm_min);
-    draw_text_center(&font_46, 86, 160, hm, RGB(255, 255, 255));
+    /* Stacked Massive Bold Clock: HH / MM. (with MaoFan orange accent dot) */
+    char hh[8], mm[8];
+    snprintf(hh, sizeof(hh), "%02d", tm_now->tm_hour);
+    snprintf(mm, sizeof(mm), "%02d", tm_now->tm_min);
+    draw_text_center(&font_50, 86, 142, hh, RGB(255, 255, 255));
+
+    int mw = measure_text(&font_50, mm);
+    int mx = 86 - mw / 2;
+    draw_text(&font_50, mx, 188, mm, RGB(255, 255, 255));
+    draw_circle((float)(mx + mw + 7), 184.0f, 3.8f, RGB(251, 146, 60), 255);
 
     /* Date & Weekday */
     static const char *wk[] = { "周日", "周一", "周二", "周三", "周四", "周五", "周六" };
     char date_str[32];
     snprintf(date_str, sizeof(date_str), "%d月%d日 · %s",
              tm_now->tm_mon + 1, tm_now->tm_mday, wk[tm_now->tm_wday % 7]);
-    draw_text_center(&font_15, 86, 186, date_str, RGB(203, 213, 225));
+    draw_text_center(&font_13, 86, 212, date_str, RGB(148, 163, 184));
 
-    /* Live Status Pill */
-    char pill[40];
-    if (st->cpu_temp > 0) {
-        snprintf(pill, sizeof(pill), "%d 台在线 · %d°", st->online_clients, st->cpu_temp);
-    } else {
-        snprintf(pill, sizeof(pill), "%d 台在线", st->online_clients);
-    }
-    int text_w = measure_text(&font_13, pill);
-    int pw = text_w + 32;
-    if (pw < 112) pw = 112;
-    if (pw > 162) pw = 162;
-    int px = 86 - pw / 2;
-    draw_rrect(px, 199, pw, 29, 14.5f, RGB(12, 17, 26), true, RGB(44, 58, 82));
-    int content_x = 86 - (text_w + 11) / 2;
-    draw_circle((float)(content_x + 3), 213.5f, 3.2f, RGB(52, 211, 153), 255);
-    draw_text(&font_13, content_x + 11, 218, pill, RGB(241, 245, 249));
+    /* Minimal Live Status Line */
+    const char *st_s = st->wan_up ? "网络正常" : "网络离线";
+    rgb_t st_c = st->wan_up ? RGB(52, 211, 153) : RGB(248, 113, 113);
+    int sw = measure_text(&font_13, st_s);
+    int sx = 86 - (sw + 10) / 2;
+    draw_circle((float)(sx + 3), 230.0f, 2.8f, st_c, 255);
+    draw_text(&font_13, sx + 10, 234, st_s, RGB(203, 213, 225));
 
-    /* Two spacious tactile touch buttons (78x44, crisp 15px font) */
-    rgb_t br_border = flash_brightness ? RGB(251, 191, 36) : RGB(48, 64, 92);
-    draw_rrect(5, 244, 78, 44, 12.0f, RGB(15, 22, 34), true, br_border);
+    /* Minimal Frameless Bottom Action Bar (Brightness | Sleep) */
+    draw_hline(12, 160, 254, RGB(29, 35, 46), 255);
+    draw_vline(86, 268, 286, RGB(38, 47, 61), 255);
+
     if (flash_brightness) {
         char btxt[16];
-        snprintf(btxt, sizeof(btxt), "☀ %d%%", brightness_pct);
-        draw_text_center(&font_15, 44, 272, btxt, RGB(251, 191, 36));
+        snprintf(btxt, sizeof(btxt), "%d%%", brightness_pct);
+        int bw = measure_text(&font_14, btxt);
+        int bx = 46 - (19 + bw) / 2;
+        draw_icon(&icon_sun, bx, 270, RGB(251, 191, 36), 255);
+        draw_text(&font_14, bx + 19, 282, btxt, RGB(251, 191, 36));
     } else {
-        draw_text_center(&font_15, 44, 272, "☀ 亮度", RGB(241, 245, 249));
+        int bw = measure_text(&font_14, "亮度");
+        int bx = 46 - (19 + bw) / 2;
+        draw_icon(&icon_sun, bx, 270, RGB(148, 163, 184), 255);
+        draw_text(&font_14, bx + 19, 282, "亮度", RGB(226, 232, 240));
     }
 
-    draw_rrect(89, 244, 78, 44, 12.0f, RGB(15, 22, 34), true, RGB(48, 64, 92));
-    draw_text_center(&font_15, 128, 272, "☾ 息屏", RGB(241, 245, 249));
+    int slw = measure_text(&font_14, "息屏");
+    int slx = 126 - (19 + slw) / 2;
+    draw_icon(&icon_moon, slx, 270, RGB(148, 163, 184), 255);
+    draw_text(&font_14, slx + 19, 282, "息屏", RGB(226, 232, 240));
 
     draw_page_dots(3);
 }
@@ -1400,33 +1621,37 @@ static bool save_ppm(const char *path) {
 static void fill_demo_state(mf_state_t *st) {
     memset(st, 0, sizeof(*st));
     st->wan_up = true;
-    st->tx_bps = 8.55f * 1024.0f * 1024.0f;
-    st->rx_bps = 60.3f * 1024.0f * 1024.0f;
-    static const float tx_s[HIST_LEN] = {
-        1.2f, 1.8f, 2.5f, 3.1f, 2.2f, 1.9f, 2.8f, 4.1f, 3.5f, 3.9f, 5.0f, 4.2f,
-        5.8f, 6.2f, 5.1f, 6.9f, 7.6f, 6.4f, 8.2f, 7.1f, 8.8f, 8.0f, 8.4f, 8.55f
+    /* 19.8 Mbps download, 3.7 Mbps upload (bytes/sec = Mbps * 1e6 / 8) */
+    st->rx_bps = 19.8f * 1000000.0f / 8.0f;
+    st->tx_bps = 3.7f * 1000000.0f / 8.0f;
+    static const float rx_m[HIST_LEN] = {
+        4.2f, 5.1f, 6.0f, 5.4f, 7.8f, 9.2f, 8.6f, 8.2f, 10.4f, 12.1f, 11.2f, 9.8f,
+        12.4f, 14.5f, 13.8f, 15.6f, 17.8f, 16.4f, 15.9f, 17.5f, 18.8f, 18.2f, 19.1f, 19.8f
     };
-    static const float rx_s[HIST_LEN] = {
-        12.0f, 18.0f, 15.0f, 22.0f, 26.0f, 20.0f, 28.0f, 36.0f, 30.0f, 41.0f, 45.0f, 39.0f,
-        51.0f, 48.0f, 55.0f, 52.0f, 61.0f, 58.0f, 63.0f, 56.0f, 59.0f, 62.0f, 58.0f, 60.3f
+    static const float tx_m[HIST_LEN] = {
+        1.1f, 1.3f, 1.6f, 1.8f, 2.0f, 2.1f, 1.9f, 1.8f, 2.2f, 2.4f, 2.6f, 2.3f,
+        2.1f, 2.5f, 2.9f, 3.2f, 2.8f, 2.7f, 3.1f, 3.3f, 3.5f, 3.4f, 3.6f, 3.7f
     };
     for (int i = 0; i < HIST_LEN; i++) {
-        st->tx_hist[i] = tx_s[i] * 1024.0f * 1024.0f;
-        st->rx_hist[i] = rx_s[i] * 1024.0f * 1024.0f;
+        st->rx_hist[i] = rx_m[i] * 1000000.0f / 8.0f;
+        st->tx_hist[i] = tx_m[i] * 1000000.0f / 8.0f;
     }
-    st->today_bytes = (uint64_t)(1.62 * 1024.0 * 1024.0 * 1024.0);
+    st->today_bytes = (uint64_t)(1.57 * 1024.0 * 1024.0 * 1024.0);
     strcpy(st->nat_type, "full-cone");
-    st->gw_latency_ms = 0.6f;
+    st->ipv4_state = 2;
+    st->has_ipv6 = true;
+    st->gw_latency_ms = 0.7f;
     st->hw_offload = 2;
     st->fullcone = 1;
-    strcpy(st->tcp_cc, "CUBIC");
+    strcpy(st->tcp_cc, "BBR");
+    st->uptime_sec = 5ULL * 86400ULL + 3600ULL;
     st->cpu_cores = 3;
-    st->cpu_pct = 12;
-    st->mem_pct = 46;
-    st->flash_pct = 10;
-    st->cpu_temp = 54;
-    st->wifi_temp = 55;
-    st->online_clients = 5;
+    st->cpu_pct = 15;
+    st->mem_pct = 38;
+    st->flash_pct = 23;
+    st->cpu_temp = 48;
+    st->wifi_temp = 52;
+    st->online_clients = 9;
 }
 
 /* =========================================================================
@@ -1536,8 +1761,8 @@ int main(int argc, char **argv) {
         tm_demo.tm_mon = 11; /* Dec */
         tm_demo.tm_mday = 25;
         tm_demo.tm_wday = 5; /* Fri */
-        tm_demo.tm_hour = 0;
-        tm_demo.tm_min = 40;
+        tm_demo.tm_hour = 9;
+        tm_demo.tm_min = 52;
         for (int p = 0; p < NUM_PAGES; p++) {
             render_page(p, &demo, &tm_demo, 100, false);
             char outp[256];
@@ -1738,21 +1963,21 @@ int main(int argc, char **argv) {
                                 int tx = start_x;
                                 int ty = start_y;
                                 if (page == 3) {
-                                    if (ty >= 236 && ty <= 298 && tx <= 85) {
+                                    if (ty >= 246 && ty <= 312 && tx <= 85) {
                                         /* Brightness cycle */
                                         br_idx = (br_idx + 1) % 3;
                                         brightness = br_levels[br_idx];
                                         bl_set(brightness, true);
                                         br_flash_until = mono_now() + 2.0;
                                         need_redraw = true;
-                                    } else if (ty >= 236 && ty <= 298 && tx >= 86) {
+                                    } else if (ty >= 246 && ty <= 312 && tx >= 86) {
                                         /* Sleep screen */
                                         screen_on = false;
                                         bl_set(brightness, false);
-                                    } else if (tx >= 122 && ty < 220) {
+                                    } else if (tx >= 122 && ty < 240) {
                                         page = (page + 1) % NUM_PAGES;
                                         need_redraw = true;
-                                    } else if (tx <= 50 && ty < 220) {
+                                    } else if (tx <= 50 && ty < 240) {
                                         page = (page + NUM_PAGES - 1) % NUM_PAGES;
                                         need_redraw = true;
                                     }
