@@ -31,7 +31,6 @@ const FONTS = [
   { name: 'font_38', size: 38, weight: 800, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789.-') },
   { name: 'font_30', size: 30, weight: 800, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789.-') },
   { name: 'font_18', size: 18, weight: 700, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789°.-') },
-  { name: 'font_15', size: 15, weight: 700, tabular: false, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + SYMS + CN) },
   { name: 'font_14', size: 14, weight: 600, tabular: true, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + SYMS + CN) },
   { name: 'font_13', size: 13, weight: 500, tabular: true, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + SYMS + CN) },
 ];
