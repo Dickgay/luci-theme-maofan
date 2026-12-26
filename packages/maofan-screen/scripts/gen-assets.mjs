@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Generates packages/maofan-screen/src/assets.h with 4-bit anti-aliased
-// SF Pro Display / PingFang SC glyphs, MaoFan Cat logo, and V5 wireframe icons.
+// SF Pro Display / PingFang SC glyphs (with tabular digits), MaoFan Cat logo,
+// and crisp action icons for Cloud-Fan V7 1.47" (172x320) V6 UI.
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -18,91 +19,36 @@ const CAT_D = pathMatch[1];
 
 const ASCII = Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i)).join('');
 const SYMS = '↑↓·°—';
-const CN = '实时流量上传下载今日总量网络状态硬件云帆在线离线正常类型公网内网无直连未检测暂全锥形极佳受限良好端口一般对称未连接网关延迟加速软件卸载开启关闭拥塞控制运行时长天小时分钟内存存储周一二三四五六日月台亮度息屏';
+const CN = '实时流量上传下载今日台在线网络状态公内无有未连接检测中离线动态拨号静态无线中继蜂窝共享活跃拥塞控制加速硬件软件开启内存存储云帆月日周一二三四五六正常断开亮度息屏';
 
 function uniqueSorted(str) {
   return [...new Set([...str])].sort((a, b) => a.codePointAt(0) - b.codePointAt(0));
 }
 
 const FONTS = [
-  { name: 'font_50', size: 50, weight: 800, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789') },
-  { name: 'font_38', size: 38, weight: 800, family: '"SF Pro Display", "PingFang SC", -apple-system, sans-serif', chars: uniqueSorted('0123456789NAT 公网离线未检测') },
-  { name: 'font_34', size: 34, weight: 800, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789.-') },
-  { name: 'font_18', size: 18, weight: 800, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789°.-') },
-  { name: 'font_14', size: 14, weight: 600, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + SYMS + CN) },
-  { name: 'font_13', size: 13, weight: 600, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + SYMS + CN) },
+  { name: 'font_64', size: 64, weight: 800, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789') },
+  { name: 'font_40', size: 40, weight: 800, tabular: false, family: '"SF Pro Display", "PingFang SC", -apple-system, sans-serif', chars: uniqueSorted('0123456789NAT公网离线检测中未') },
+  { name: 'font_35', size: 35, weight: 800, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789.-') },
+  { name: 'font_28', size: 28, weight: 800, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789.-') },
+  { name: 'font_16', size: 16, weight: 700, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789°.-') },
+  { name: 'font_14', size: 14, weight: 700, tabular: false, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + SYMS + CN) },
+  { name: 'font_13', size: 13, weight: 600, tabular: true, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + SYMS + CN) },
+  { name: 'font_12', size: 12, weight: 500, tabular: true, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + SYMS + CN) },
 ];
 
-// Crisp wireframe icons rasterized onto 4-bit AA alpha bitmaps
+// Crisp bottom action icons rasterized onto 4-bit AA alpha bitmaps
 const WIRE_ICONS = [
   {
-    name: 'icon_route', w: 14, h: 14, vb: 16,
-    strokes: [
-      { d: 'M2.5 5h6.8a2 2 0 0 1 0 4H6.7a2 2 0 0 0 0 4h6.8', sw: 1.5 },
-    ],
-    fills: [
-      { cx: 2.5, cy: 5, r: 1.5 },
-      { cx: 13.5, cy: 13, r: 1.5 },
-    ]
-  },
-  {
-    name: 'icon_bolt', w: 14, h: 14, vb: 16,
-    strokes: [
-      { d: 'M9.3 1.8L3.4 9h4.4l-1.1 5.2L12.6 7H8.2l1.1-5.2Z', sw: 1.4 },
-    ]
-  },
-  {
-    name: 'icon_gauge', w: 14, h: 14, vb: 16,
-    strokes: [
-      { d: 'M2.2 11.6a6.1 6.1 0 1 1 11.6 0', sw: 1.5 },
-      { d: 'M8 10.6L11.2 7', sw: 1.5 },
-    ],
-    fills: [
-      { cx: 8, cy: 10.6, r: 1.35 },
-    ]
-  },
-  {
-    name: 'icon_clock', w: 14, h: 14, vb: 16,
-    strokes: [
-      { circle: [8, 8, 5.8], sw: 1.45 },
-      { d: 'M8 4.6V8l2.5 1.7', sw: 1.45 },
-    ]
-  },
-  {
-    name: 'icon_cpu', w: 14, h: 14, vb: 16,
-    strokes: [
-      { rrect: [4.2, 4.2, 7.6, 7.6, 1.5], sw: 1.4 },
-      { d: 'M6 1.5v2.4M10 1.5v2.4M6 12.1v2.4M10 12.1v2.4M1.5 6h2.4M1.5 10h2.4M12.1 6h2.4M12.1 10h2.4', sw: 1.3 },
-    ]
-  },
-  {
-    name: 'icon_mem', w: 14, h: 14, vb: 16,
-    strokes: [
-      { rrect: [1.8, 4.2, 12.4, 7.6, 1.5], sw: 1.4 },
-      { d: 'M5 6.8v2.4M8 6.8v2.4M11 6.8v2.4', sw: 1.4 },
-    ]
-  },
-  {
-    name: 'icon_disk', w: 14, h: 14, vb: 16,
-    strokes: [
-      { rrect: [2.2, 2.8, 11.6, 10.4, 1.8], sw: 1.4 },
-      { d: 'M2.4 9.5h11.2', sw: 1.3 },
-    ],
-    fills: [
-      { cx: 11, cy: 11.3, r: 0.9 },
-    ]
-  },
-  {
-    name: 'icon_sun', w: 15, h: 15, vb: 16,
+    name: 'icon_sun', w: 14, h: 14, vb: 16,
     strokes: [
       { circle: [8, 8, 2.7], sw: 1.45 },
       { d: 'M8 1.6v1.8M8 12.6v1.8M1.6 8h1.8M12.6 8h1.8M3.5 3.5l1.3 1.3M11.2 11.2l1.3 1.3M12.5 3.5l-1.3 1.3M4.8 11.2l-1.3 1.3', sw: 1.4 },
     ]
   },
   {
-    name: 'icon_moon', w: 15, h: 15, vb: 16,
-    strokes: [
-      { d: 'M13.0 9.9A5.3 5.3 0 1 1 6.1 3.0a4.3 4.3 0 0 0 6.9 6.9Z', sw: 1.45 },
+    name: 'icon_moon', w: 14, h: 14, vb: 16,
+    fillPaths: [
+      'M12.8 9.9A5.4 5.4 0 1 1 6.1 3.2a4.3 4.3 0 0 0 6.7 6.7Z',
     ]
   }
 ];
@@ -124,15 +70,15 @@ function pack4(alphaArr) {
 
 function renderFonts() {
   const c = document.createElement('canvas');
-  c.width = 128; c.height = 128;
+  c.width = 160; c.height = 160;
   const ctx = c.getContext('2d', { willReadFrequently: true });
   const results = [];
 
   for (const f of FONTS) {
     ctx.font = f.weight + ' ' + f.size + 'px ' + f.family;
     ctx.textBaseline = 'alphabetic';
-    const baseY = 88;
-    const baseX = 24;
+    const baseY = 120;
+    const baseX = 28;
     const glyphs = [];
     const bitmapBytes = [];
     let ascent = Math.round(f.size * 0.85);
@@ -180,6 +126,22 @@ function renderFonts() {
         glyphs.push({ cp, w, h, ox, oy, adv, off });
       }
     }
+
+    // Enforce tabular-nums (uniform digit advance) so live values never jitter horizontally
+    if (f.tabular) {
+      const digits = glyphs.filter(g => g.cp >= 0x30 && g.cp <= 0x39);
+      if (digits.length > 0) {
+        const maxAdv = Math.max(...digits.map(g => g.adv));
+        for (const g of digits) {
+          const delta = maxAdv - g.adv;
+          if (delta > 0) {
+            g.ox += Math.round(delta / 2);
+            g.adv = maxAdv;
+          }
+        }
+      }
+    }
+
     results.push({ name: f.name, size: f.size, ascent, descent, glyphs, data: bitmapBytes });
   }
   return results;
@@ -197,18 +159,18 @@ function rasterizeCanvas(c) {
 
 function renderIcons() {
   const results = [];
-  // 1. Authentic MaoFan Cat Logo (34x38 for Page 3 desk clock centerpiece)
+  // 1. Authentic MaoFan Cat Logo (16x18 for Page 3 top-left header)
   {
-    const w = 34, h = 38;
+    const w = 16, h = 18;
     const c = document.createElement('canvas');
     c.width = w; c.height = h;
     const ctx = c.getContext('2d', { willReadFrequently: true });
     ctx.scale(w / 166.0, h / 184.0);
     ctx.fillStyle = '#ffffff';
     ctx.fill(new Path2D(CAT_D), 'evenodd');
-    results.push({ name: 'icon_cat_desk', w, h, data: rasterizeCanvas(c) });
+    results.push({ name: 'icon_cat_hdr', w, h, data: rasterizeCanvas(c) });
   }
-  // 2. Crisp wireframe icons
+  // 2. Crisp action icons
   for (const ic of WIRE_ICONS) {
     const c = document.createElement('canvas');
     c.width = ic.w; c.height = ic.h;
@@ -231,6 +193,9 @@ function renderIcons() {
         ctx.roundRect(s.rrect[0], s.rrect[1], s.rrect[2], s.rrect[3], s.rrect[4]);
         ctx.stroke();
       }
+    }
+    for (const d of (ic.fillPaths || [])) {
+      ctx.fill(new Path2D(d));
     }
     for (const fl of (ic.fills || [])) {
       ctx.beginPath();
