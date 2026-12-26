@@ -26,27 +26,27 @@ function uniqueSorted(str) {
 }
 
 const FONTS = [
-  { name: 'font_64', size: 64, weight: 800, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789') },
+  { name: 'font_68', size: 68, weight: 800, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789') },
   { name: 'font_40', size: 40, weight: 800, tabular: false, family: '"SF Pro Display", "PingFang SC", -apple-system, sans-serif', chars: uniqueSorted('0123456789NAT公网离线检测中未') },
-  { name: 'font_35', size: 35, weight: 800, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789.-') },
-  { name: 'font_28', size: 28, weight: 800, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789.-') },
-  { name: 'font_16', size: 16, weight: 700, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789°.-') },
-  { name: 'font_14', size: 14, weight: 700, tabular: false, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + SYMS + CN) },
-  { name: 'font_13', size: 13, weight: 600, tabular: true, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + SYMS + CN) },
-  { name: 'font_12', size: 12, weight: 500, tabular: true, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + SYMS + CN) },
+  { name: 'font_38', size: 38, weight: 800, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789.-') },
+  { name: 'font_30', size: 30, weight: 800, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789.-') },
+  { name: 'font_18', size: 18, weight: 700, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789°.-') },
+  { name: 'font_15', size: 15, weight: 700, tabular: false, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + SYMS + CN) },
+  { name: 'font_14', size: 14, weight: 600, tabular: true, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + SYMS + CN) },
+  { name: 'font_13', size: 13, weight: 500, tabular: true, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + SYMS + CN) },
 ];
 
 // Crisp bottom action icons rasterized onto 4-bit AA alpha bitmaps
 const WIRE_ICONS = [
   {
-    name: 'icon_sun', w: 14, h: 14, vb: 16,
+    name: 'icon_sun', w: 15, h: 15, vb: 16,
     strokes: [
       { circle: [8, 8, 2.7], sw: 1.45 },
       { d: 'M8 1.6v1.8M8 12.6v1.8M1.6 8h1.8M12.6 8h1.8M3.5 3.5l1.3 1.3M11.2 11.2l1.3 1.3M12.5 3.5l-1.3 1.3M4.8 11.2l-1.3 1.3', sw: 1.4 },
     ]
   },
   {
-    name: 'icon_moon', w: 14, h: 14, vb: 16,
+    name: 'icon_moon', w: 15, h: 15, vb: 16,
     fillPaths: [
       'M12.8 9.9A5.4 5.4 0 1 1 6.1 3.2a4.3 4.3 0 0 0 6.7 6.7Z',
     ]
