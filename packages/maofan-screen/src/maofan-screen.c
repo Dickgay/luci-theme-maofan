@@ -1224,7 +1224,7 @@ static void format_bytes_short(uint64_t b, char *out, size_t sz) {
  * ========================================================================= */
 
 static void draw_v6_header(const char *title) {
-    draw_text(&font_14, 12, 24, title, RGB(238, 241, 245));
+    draw_text(&font_14, 12, 24, title, RGB(163, 174, 191));
     draw_hline(12, 160, 34, RGB(30, 35, 43), 255);
 }
 
@@ -1482,9 +1482,9 @@ static void render_page_desk(const mf_state_t *st, const struct tm *tm_now,
                              int brightness_pct, bool flash_brightness) {
     fb_clear(RGB(0, 0, 0));
 
-    /* Top-left compact white MaoFan Cat Logo + 云帆 V7 */
-    draw_icon(&icon_cat_hdr, 12, 10, RGB(238, 241, 245), 255);
-    draw_text(&font_14, 34, 24, "云帆 V7", RGB(238, 241, 245));
+    /* Top-left compact soft-silver MaoFan Cat Logo + 云帆 V7 */
+    draw_icon(&icon_cat_hdr, 12, 10, RGB(163, 174, 191), 255);
+    draw_text(&font_14, 34, 24, "云帆 V7", RGB(163, 174, 191));
     draw_hline(12, 160, 34, RGB(30, 35, 43), 255);
 
     /* Center Massive 68px Stacked Clock (no orange dot) */
