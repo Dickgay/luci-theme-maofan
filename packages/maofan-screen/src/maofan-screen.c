@@ -1797,6 +1797,9 @@ int main(int argc, char **argv) {
     int touch_fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
     if (touch_fd < 0) {
         fprintf(stderr, "Warning: cannot open /dev/input/event0 (%s), running display-only\n", strerror(errno));
+    } else {
+        /* Exclusively grab touchscreen so stray background daemons cannot receive taps */
+        ioctl(touch_fd, EVIOCGRAB, 1);
     }
 
     /* Brightness presets: 100%, 60%, 25% */
@@ -1808,7 +1811,7 @@ int main(int argc, char **argv) {
     brightness = br_levels[br_idx];
 
     bool screen_on = true;
-    bl_set(brightness, true);
+    bool need_backlight_on = true;
 
     mf_state_t st;
     memset(&st, 0, sizeof(st));
@@ -1845,6 +1848,7 @@ int main(int argc, char **argv) {
         /* Idle auto-sleep */
         if (sleep_sec > 0 && screen_on && (now - last_touch) >= (double)sleep_sec) {
             screen_on = false;
+            need_backlight_on = false;
             bl_set(brightness, false);
         }
 
@@ -1857,7 +1861,17 @@ int main(int argc, char **argv) {
             struct tm tm_now;
             localtime_r(&tnow, &tm_now);
             render_page(page, &st, &tm_now, br_pcts[br_idx], now < br_flash_until);
-            flush_to_fb(fb_map, rotate_deg);
+            if (need_backlight_on) {
+                /* Unblank controller + flush fresh frame BEFORE turning backlight on (zero flash) */
+                if (g_fb_fd >= 0) ioctl(g_fb_fd, FBIOBLANK, FB_BLANK_UNBLANK);
+                write_str_file("/sys/class/graphics/fb0/blank", "0\n");
+                flush_to_fb(fb_map, rotate_deg);
+                usleep(30000);
+                bl_set(brightness, true);
+                need_backlight_on = false;
+            } else {
+                flush_to_fb(fb_map, rotate_deg);
+            }
             last_draw = now;
             need_redraw = false;
         }
@@ -1895,9 +1909,9 @@ int main(int argc, char **argv) {
                             last_touch = mono_now();
 
                             if (!screen_on) {
-                                /* First tap while asleep just wakes display cleanly */
+                                /* First tap while asleep renders fresh frame before lighting backlight */
                                 screen_on = true;
-                                bl_set(brightness, true);
+                                need_backlight_on = true;
                                 need_redraw = true;
                                 continue;
                             }
@@ -1923,6 +1937,7 @@ int main(int argc, char **argv) {
                                     } else if (ty >= 246 && ty <= 312 && tx >= 86) {
                                         /* Sleep screen */
                                         screen_on = false;
+                                        need_backlight_on = false;
                                         bl_set(brightness, false);
                                     } else if (tx >= 122 && ty < 240) {
                                         page = (page + 1) % NUM_PAGES;
@@ -1955,7 +1970,10 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (touch_fd >= 0) close(touch_fd);
+    if (touch_fd >= 0) {
+        ioctl(touch_fd, EVIOCGRAB, 0);
+        close(touch_fd);
+    }
     munmap(fb_map, finfo.smem_len);
     close(fb_fd);
     return 0;

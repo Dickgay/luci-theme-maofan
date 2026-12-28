@@ -24,12 +24,15 @@ stop_conflicting_screens() {
 	if [ -x /etc/init.d/zimos2 ]; then
 		/etc/init.d/zimos2 stop >/dev/null 2>&1 || true
 	fi
-	if [ -x /etc/init.d/gl_screen ] && pidof gl_screen >/dev/null 2>&1; then
+	if [ -x /etc/init.d/gl_screen ]; then
 		/etc/init.d/gl_screen stop >/dev/null 2>&1 || true
 		for i in 1 2 3 4 5; do
 			pidof gl_screen >/dev/null 2>&1 || break
 			sleep 1
 		done
+		if pidof gl_screen >/dev/null 2>&1; then
+			killall -9 gl_screen >/dev/null 2>&1 || true
+		fi
 	fi
 }
 
