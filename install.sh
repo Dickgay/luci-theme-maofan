@@ -531,6 +531,7 @@ install_screen_unpack() {
 
 	tar -xzf "$TMP_DIR/$PKG_SCREEN" -C "$TMP_DIR/unpack_screen" || return 1
 	[ -f "$TMP_DIR/unpack_screen/data.tar.gz" ] || return 1
+	: > "$TMP_DIR/screen_manifest.raw"
 	tar -tzf "$TMP_DIR/unpack_screen/data.tar.gz" | sed -n 's:^\./:/:p' >> "$TMP_DIR/screen_manifest.raw" || true
 	tar -xzf "$TMP_DIR/unpack_screen/data.tar.gz" -C / || return 1
 
@@ -539,12 +540,26 @@ install_screen_unpack() {
 	fi
 
 	if [ -f "$MANIFEST_FILE" ] && [ -s "$TMP_DIR/screen_manifest.raw" ]; then
-		cat "$MANIFEST_FILE" "$TMP_DIR/screen_manifest.raw" | sort -u > "$TMP_DIR/manifest.merged"
+		: > "$TMP_DIR/screen_manifest.files"
+		while IFS= read -r fpath; do
+			[ -n "$fpath" ] || continue
+			if [ -f "$fpath" ] || [ -L "$fpath" ]; then
+				printf '%s\n' "$fpath" >> "$TMP_DIR/screen_manifest.files"
+			fi
+		done < "$TMP_DIR/screen_manifest.raw"
+		cat "$MANIFEST_FILE" "$TMP_DIR/screen_manifest.files" | sort -u > "$TMP_DIR/manifest.merged"
 		mv -f "$TMP_DIR/manifest.merged" "$MANIFEST_FILE"
 	fi
+	return 0
+}
 
-	[ -x /etc/init.d/maofan-screen ] && /etc/init.d/maofan-screen enable >/dev/null 2>&1 || true
-	[ -x /etc/init.d/maofan-screen ] && /etc/init.d/maofan-screen restart >/dev/null 2>&1 || true
+ensure_screen_service() {
+	[ -x /etc/init.d/maofan-screen ] || return 0
+	sc_en="$(uci -q get maofan_screen.main.enabled 2>/dev/null || echo 1)"
+	if [ "$sc_en" != "0" ]; then
+		/etc/init.d/maofan-screen enable >/dev/null 2>&1 || true
+		/etc/init.d/maofan-screen restart >/dev/null 2>&1 || true
+	fi
 }
 
 install_screen_pkg() {
@@ -554,16 +569,19 @@ install_screen_pkg() {
 			MAOFAN_SCREEN_RESTARTING=1 /etc/init.d/maofan-screen stop >/dev/null 2>&1 || true
 		fi
 		if opkg install "$TMP_DIR/$PKG_SCREEN"; then
+			ensure_screen_service
 			log "已通过 opkg 安装并启动 MaoFan 副屏组件"
 			return 0
 		fi
 		if opkg install --nodeps "$TMP_DIR/$PKG_SCREEN"; then
+			ensure_screen_service
 			log "已通过 opkg (--nodeps) 安装并启动 MaoFan 副屏组件"
 			return 0
 		fi
 		warn "opkg 安装副屏包受限，自动回退兼容解包模式..."
 	fi
 	if install_screen_unpack; then
+		ensure_screen_service
 		log "已安装并启动 MaoFan 副屏组件（可在设置页随时开关或恢复原厂屏）"
 	else
 		warn "副屏组件安装失败（不影响主题与仪表盘正常使用）"
