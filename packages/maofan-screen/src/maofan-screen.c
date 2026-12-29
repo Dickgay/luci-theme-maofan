@@ -453,6 +453,7 @@ typedef struct {
     uint64_t prev_rx_bytes, prev_tx_bytes;
     double prev_ts;
     bool has_prev_bytes;
+    bool use_wan_sample;
 
     float rx_bps; /* download bytes/sec */
     float tx_bps; /* upload bytes/sec */
@@ -573,6 +574,7 @@ static void push_hist(float *arr, float v) {
 
 /* Parse /tmp/maofan-history.json */
 static void poll_history_json(mf_state_t *st) {
+    st->use_wan_sample = false;
     size_t len = 0;
     char *buf = read_file_buf("/tmp/maofan-history.json", 131072, &len);
     if (!buf) return;
@@ -657,13 +659,24 @@ static void poll_history_json(mf_state_t *st) {
         }
     }
 
-    /* Fallback to wan_latest if sysfs WAN counters unavailable */
-    if (!st->has_prev_bytes) {
-        const char *wl = strstr(buf, "\"wan_latest\"");
-        if (wl) {
-            double rx = 0, tx = 0;
-            if (json_get_double(wl, "rx", &rx)) st->rx_bps = (float)rx;
-            if (json_get_double(wl, "tx", &tx)) st->tx_bps = (float)tx;
+    /* PPPoE counters may miss offloaded traffic. Use the same fresh, reconciled
+     * sample as LuCI for those links, keeping sysfs baselines warm for fallback. */
+    bool pppoe = false;
+    for (int i = 0; i < st->wan_dev_count; ++i)
+        if (strncmp(st->wan_devs[i], "pppoe-", 6) == 0) pppoe = true;
+    const char *wl = strstr(buf, "\"wan_latest\"");
+    double updated, interval, stamp, rx, tx;
+    double now = (double)time(NULL);
+    if (wl && json_get_double(buf, "updated", &updated) &&
+        json_get_double(buf, "interval", &interval) && interval >= 1 && interval <= 30 &&
+        json_get_double(wl, "time", &stamp) && stamp == updated &&
+        now >= stamp && now - stamp <= 2 * interval &&
+        json_get_double(wl, "rx", &rx) && rx >= 0 &&
+        json_get_double(wl, "tx", &tx) && tx >= 0) {
+        st->use_wan_sample = pppoe;
+        if (pppoe || !st->has_prev_bytes) {
+            st->rx_bps = (float)rx;
+            st->tx_bps = (float)tx;
         }
     }
 
@@ -701,8 +714,10 @@ static void poll_wan_rates_1s(mf_state_t *st) {
         double dt = now - st->prev_ts;
         double drx = (sum_rx >= st->prev_rx_bytes) ? (double)(sum_rx - st->prev_rx_bytes) : 0.0;
         double dtx = (sum_tx >= st->prev_tx_bytes) ? (double)(sum_tx - st->prev_tx_bytes) : 0.0;
-        st->rx_bps = (float)(drx / dt);
-        st->tx_bps = (float)(dtx / dt);
+        if (!st->use_wan_sample) {
+            st->rx_bps = (float)(drx / dt);
+            st->tx_bps = (float)(dtx / dt);
+        }
         push_hist(st->rx_hist, st->rx_bps);
         push_hist(st->tx_hist, st->tx_bps);
     }

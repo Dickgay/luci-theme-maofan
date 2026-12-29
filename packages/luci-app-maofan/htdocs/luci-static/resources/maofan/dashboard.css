@@ -4405,7 +4405,8 @@ html[data-darkmode="true"] .mf-cg-tooltip {
 /* ============================================================================
  * v1.1.0 Settings Modal & v1.2.0 Update Modal sizing
  * ============================================================================ */
-.mf-update-modal {
+.mf-modal.mf-update-modal {
+	max-height: min(88vh, 100dvh - 24px);
 	max-width: 520px;
 }
 

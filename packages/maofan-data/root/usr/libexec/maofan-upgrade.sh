@@ -364,7 +364,7 @@ if [ "$SCREEN_ONLY" -eq 1 ]; then
 		(cd "$TMP_DIR" && sha256sum -c verify_screen.sums >> "$LOG_FILE" 2>&1) || fail "副屏组件 SHA-256 校验失败，已中止安装"
 		log_line "副屏组件 SHA-256 校验通过"
 	else
-		tar -tzf "$TMP_DIR/$PKG_SCREEN" 2>/dev/null | grep -q 'data.tar.gz' || fail "${PKG_SCREEN} 归档校验失败"
+		fail "缺少 sha256sum，无法校验副屏组件"
 	fi
 
 	write_state "running" 5 88 "正在安装并启动云帆 V7 副屏…" "$TARGET_VER"
@@ -375,8 +375,25 @@ if [ "$SCREEN_ONLY" -eq 1 ]; then
 		uci -q set maofan_screen.main.enabled='1' || true
 		uci commit maofan_screen >/dev/null 2>&1 || true
 	fi
-	[ -x /etc/init.d/maofan-screen ] && /etc/init.d/maofan-screen enable >/dev/null 2>&1 || true
-	[ -x /etc/init.d/maofan-screen ] && /etc/init.d/maofan-screen restart >/dev/null 2>&1 || true
+	screen_started=0
+	if /etc/init.d/maofan-screen enable >> "$LOG_FILE" 2>&1 &&
+	   /etc/init.d/maofan-screen restart >> "$LOG_FILE" 2>&1; then
+		for attempt in 1 2 3 4; do
+			sleep 1
+			for proc in /proc/[0-9]*; do
+				if [ "$(readlink "$proc/exe" 2>/dev/null)" = /usr/libexec/maofan-screen ]; then
+					screen_started=1
+					break 2
+				fi
+			done
+		done
+	fi
+	if [ "$screen_started" != 1 ]; then
+		/etc/init.d/maofan-screen disable >> "$LOG_FILE" 2>&1 || true
+		/etc/init.d/maofan-screen stop >> "$LOG_FILE" 2>&1 || true
+		uci -q set maofan_screen.main.enabled=0 && uci commit maofan_screen || true
+		fail "副屏已安装但启动失败，已尝试恢复原厂屏，请检查日志后重新打开设置"
+	fi
 	log_line "云帆 V7 副屏组件安装并启动完成！"
 	write_state "done" 5 100 "云帆 V7 副屏已安装并启用" "$TARGET_VER"
 	exit 0
@@ -454,7 +471,8 @@ else
 		tar -tzf "$TMP_DIR/$f" 2>/dev/null | grep -q 'data.tar.gz' || fail "${f} 归档校验失败"
 	done
 	if [ "$SCREEN_DOWNLOADED" -eq 1 ]; then
-		tar -tzf "$TMP_DIR/$PKG_SCREEN" 2>/dev/null | grep -q 'data.tar.gz' || SCREEN_DOWNLOADED=0
+		log_line "缺少 sha256sum，已跳过副屏更新"
+		SCREEN_DOWNLOADED=0
 	fi
 	log_line "系统未内置 sha256sum，已通过 tar 归档完整性检查"
 fi

@@ -24,6 +24,7 @@ die()  { printf '[MaoFan] 错误：%s\n' "$*" >&2; exit 1; }
 
 cleanup() {
 	[ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ] && rm -rf "$TMP_DIR"
+	return 0
 }
 trap cleanup EXIT INT TERM
 
@@ -398,6 +399,9 @@ if command -v sha256sum >/dev/null 2>&1 && download_asset "SHA256SUMS.txt"; then
 		(cd "$TMP_DIR" && sha256sum -c verify.sums >/dev/null 2>&1) || \
 			die "安装包 SHA256 校验失败，已中止安装"
 	fi
+elif [ "$SCREEN_DOWNLOADED" -eq 1 ]; then
+	warn "无法校验副屏组件 SHA256，跳过副屏安装，可稍后在设置中重试"
+	SCREEN_DOWNLOADED=0
 fi
 
 # 通过真实运行能力检测核心依赖（仅需 LuCI 自带的 ucode + fs/ubus/uci + rpcd，零额外依赖）
