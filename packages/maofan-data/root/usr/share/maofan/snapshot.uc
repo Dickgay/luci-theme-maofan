@@ -1024,6 +1024,26 @@ function collect_ports(wans, lan_status, uplink_role, pon_status) {
 		return d;
 	};
 
+	let cellular_phys_devs = {};
+	let mark_cellular_dev = (raw) => {
+		let d = strip_vlan(raw);
+		if (type(d) == 'string' && length(d))
+			cellular_phys_devs[d] = true;
+	};
+	for (let w in (wans ?? [])) {
+		if (is_cellular_wan(w)) {
+			mark_cellular_dev(w?.phys_device);
+			mark_cellular_dev(w?.status?.device);
+			mark_cellular_dev(w?.device);
+		}
+	}
+	cfg.foreach('network', 'interface', (s) => {
+		if (CELLULAR_PROTOS[lc(trim('' + (s.proto ?? '')))]) {
+			mark_cellular_dev(type(s.device) == 'string' ? s.device : null);
+			mark_cellular_dev(type(s.ifname) == 'string' ? s.ifname : null);
+		}
+	});
+
 	let wan_zone_ifaces = {};
 	cfg.foreach('firewall', 'zone', (s) => {
 		let zname = lc(trim('' + (s.name ?? '')));
@@ -1086,7 +1106,7 @@ function collect_ports(wans, lan_status, uplink_role, pon_status) {
 	// 2. DSA / bridge / standalone LAN ports (active br-lan/brif + UCI br-lan + sysfs lan*, board.json fallback)
 	let dsa_lans = [];
 	let add_lan_port = (name) => {
-		if (type(name) != 'string' || seen[name] || wan_phys_devs[name])
+		if (type(name) != 'string' || seen[name] || wan_phys_devs[name] || cellular_phys_devs[name])
 			return;
 		if (!is_physical_wired_dev(name, switch_cpu_devs))
 			return;

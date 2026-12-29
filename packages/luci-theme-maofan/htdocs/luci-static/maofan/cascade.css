@@ -996,24 +996,14 @@ ul.cbi-tabmenu > li.cbi-tab > a {
 	border-bottom: 0;
 }
 
-/* #128: OpenWrt 24.10+/25.12 GridSection sets data-title on every row for mobile labels,
- * causing bootstrap.css to render a phantom duplicate column on desktop Firewall tables.
- * Only show the desktop ::before cell when the table header explicitly carries .named. */
+/* #128: OpenWrt 24.10+/25.12 LuCI tables render a real Name column while still placing
+ * .named on headers and data-title on rows. Hide legacy bootstrap.css ::before cells
+ * so desktop headers stay column-aligned with data cells. */
+.cbi-section-table-titles.named::before,
 .cbi-section-table-descr.named::before,
 .cbi-section-table-row[data-title]::before {
 	content: none;
 	display: none;
-}
-
-.table:has(> .cbi-section-table-titles.named) > .cbi-section-table-row[data-title]::before {
-	content: attr(data-title) " ";
-	display: table-cell;
-	padding: 11px 12px;
-	border: 0;
-	border-bottom: 1px solid var(--mf-border);
-	font-weight: 600;
-	color: var(--mf-ink);
-	vertical-align: middle;
 }
 
 .td.cbi-section-actions > div {
@@ -1923,7 +1913,7 @@ html[data-darkmode="true"] .ifacebox .ifacebox-head[style] {
 	#maincontent .table .tr:not(.table-titles):not(.cbi-section-table-titles):not(.cbi-section-table-descr):last-child {
 		border-bottom: 0;
 	}
-	#maincontent .table .tr.cbi-section-table-row[data-title]::before {
+	#maincontent .table .tr.cbi-section-table-row[data-title]:not(:has(> .td[data-title]))::before {
 		content: attr(data-title);
 		display: block;
 		flex: 1 1 100%;

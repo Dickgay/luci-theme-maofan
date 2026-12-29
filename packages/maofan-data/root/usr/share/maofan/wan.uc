@@ -64,16 +64,32 @@ function is_cellular_proto(proto) {
 	return !!match(lc('' + (proto ?? '')), /^(wwan|qmi|mbim|ncm|3g|lte|gobinet|modemmanager)$/);
 }
 
+function is_wifi_netdev(dev) {
+	if (type(dev) != 'string' || !length(dev))
+		return false;
+	if (match(lc(dev), /^(phy[0-9]+[-_]|wlan|apcli|sta[0-9]|wds|ra[0-9]|rai[0-9]|rax[0-9]|wl[0-9]|ath[0-9]|wifi)/))
+		return true;
+	if (match(dev, /^[A-Za-z0-9_.-]{1,32}$/) &&
+	    (fs.access('/sys/class/net/' + dev + '/wireless') || fs.access('/sys/class/net/' + dev + '/phy80211')))
+		return true;
+	return false;
+}
+
 // Detect a cellular/CPE uplink so the dashboard can label it "CPE" instead of
 // a wired "WAN" (e.g. cpe_4 is a dhcp child sharing eth1 with the wwan parent cpe).
+// Exclude standard LuCI Wi-Fi STA repeater interfaces (default name "wwan", proto "dhcp", dev "phy0-sta0").
 function is_cellular_wan(name, st, dump_list) {
 	if (!st)
 		return false;
-	let n = lc('' + (name ?? ''));
-	if (is_cellular_proto(st.proto) || match(n, /^(cpe|cellular|wwan|modem|4g|5g|lte)([_-].*)?$/))
+	if (is_cellular_proto(st.proto))
 		return true;
 	let dev = type(st.device) == 'string' && length(st.device) ? st.device : null;
 	let l3 = type(st.l3_device) == 'string' && length(st.l3_device) ? st.l3_device : null;
+	if (is_wifi_netdev(dev) || is_wifi_netdev(l3))
+		return false;
+	let n = lc('' + (name ?? ''));
+	if (match(n, /^(cpe|cellular|wwan|modem|4g|5g|lte)([_-].*)?$/))
+		return true;
 	for (let item in (dump_list ?? [])) {
 		if (!item || item.interface == name || !is_cellular_proto(item.proto))
 			continue;

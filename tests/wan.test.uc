@@ -331,6 +331,15 @@ assert_eq(r_two_modems.wans[1].label, 'CPE2', 'second cellular strips _4 label')
 assert_eq(r_two_modems.wans[0].cellular, true, 'first cellular flag');
 assert_eq(r_two_modems.wans[1].cellular, true, 'second cellular flag');
 
+// 20b. Standard LuCI Wi-Fi repeater ("Join Network" creates interface "wwan", proto "dhcp", dev "phy0-sta0") must NOT be mislabelled CPE
+let wifi_wwan_dump = [
+	{ interface: 'lan', up: true, l3_device: 'br-lan', device: 'br-lan', proto: 'static', 'ipv4-address': [{ address: '192.168.1.1', mask: 24 }] },
+	{ interface: 'wwan', up: true, l3_device: 'phy0-sta0', device: 'phy0-sta0', proto: 'dhcp', metric: 10, 'ipv4-address': [{ address: '192.168.50.8', mask: 24 }], route: [{ target: '0.0.0.0', mask: 0, nexthop: '192.168.50.1' }] }
+];
+let r_wifi_wwan = resolve_wans('auto', wifi_wwan_dump, [{ name: 'lan', network: ['lan'] }, { name: 'wan', network: ['wwan'] }]);
+assert_eq(r_wifi_wwan.wans[0].cellular, false, 'Wi-Fi STA wwan is not cellular');
+assert_eq(r_wifi_wwan.wans[0].label, 'WAN', 'Wi-Fi STA wwan keeps WAN label');
+
 // 21. Shared physical WAN port override (PR #103): keep per-link rates, count only parent in totals
 let p103_prev = {
 	'pppoe-wan1': { rx: 1000, tx: 500, mono: 100 },
