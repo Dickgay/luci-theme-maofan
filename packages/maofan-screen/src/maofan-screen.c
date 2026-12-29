@@ -2380,15 +2380,15 @@ static void format_rate_bytes(float bytes_per_sec, char *num_out, size_t nsz, co
 static void format_rate_compact(float bytes_per_sec, char *out, size_t sz) {
     float b = bytes_per_sec > 0.0f ? bytes_per_sec : 0.0f;
     if (b >= 1024.0f * 1024.0f * 1024.0f) {
-        snprintf(out, sz, "%.1fG", b / (1024.0f * 1024.0f * 1024.0f));
+        snprintf(out, sz, "%.1fG/s", b / (1024.0f * 1024.0f * 1024.0f));
     } else if (b >= 1024.0f * 1024.0f) {
         float v = b / (1024.0f * 1024.0f);
-        snprintf(out, sz, v >= 100.0f ? "%.0fM" : "%.1fM", v);
+        snprintf(out, sz, v >= 100.0f ? "%.0fM/s" : "%.1fM/s", v);
     } else if (b >= 1024.0f) {
         float v = b / 1024.0f;
-        snprintf(out, sz, v >= 10.0f ? "%.0fK" : "%.1fK", v);
+        snprintf(out, sz, v >= 10.0f ? "%.0fK/s" : "%.1fK/s", v);
     } else if (b >= 1.0f) {
-        snprintf(out, sz, "%.0fB", b);
+        snprintf(out, sz, "%.0fB/s", b);
     } else {
         snprintf(out, sz, "0");
     }
@@ -2637,27 +2637,12 @@ static void render_sub_client_detail(const mf_state_t *st, const char *selected_
 
     draw_hline(12, 160, 150, RGB(30, 35, 43), 255);
 
-    /* 3. Today 00-24h Dual Traffic Curve */
+    /* 3. Today 00-24h Dual Traffic Curve (clean right-side breathing room) */
     int cur_hour = tm_now ? tm_now->tm_hour : 12;
     if (cur_hour < 0) cur_hour = 0;
     if (cur_hour > 23) cur_hour = 23;
 
-    uint64_t peak_b = 0;
-    for (int h = 0; h <= cur_hour; h++) {
-        uint64_t s = c->hourly_rx[h] + c->hourly_tx[h];
-        if (s > peak_b) peak_b = s;
-    }
-
     draw_text(&font_13, 12, 169, "今日 24h", RGB(139, 149, 165));
-    if (peak_b > 0) {
-        char pstr[24], bstr[16];
-        format_bytes_short(peak_b, bstr, sizeof(bstr));
-        snprintf(pstr, sizeof(pstr), "峰值 %s", bstr);
-        draw_text_right(&font_11, 160, 169, pstr, RGB(139, 149, 165));
-    } else {
-        draw_text_right(&font_11, 160, 169, "暂无流量", RGB(100, 112, 130));
-    }
-
     draw_hourly_24h_chart(12, 180, 148, 70, c->hourly_rx, c->hourly_tx, cur_hour, col_rx, col_tx);
 
     /* 4. Bottom Today Split Summary: 今日 ↓ 1.10G   ↑ 150M */
