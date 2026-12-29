@@ -2368,19 +2368,17 @@ static void render_sub_client_detail(const mf_state_t *st, const char *selected_
 
     draw_vline(86, 96, 141, RGB(30, 35, 43), 255);
 
-    /* Left column: Download */
-    draw_text(&font_11, 12, 106, "↓", col_rx);
-    draw_text(&font_11, 21, 106, "下载", RGB(139, 149, 165));
-    draw_text_right(&font_11, 80, 106, rx_unit, RGB(124, 134, 150));
+    /* Left column: Download (arrow + larger 14px unit, no redundant text) */
+    draw_text(&font_14, 12, 107, "↓", col_rx);
+    draw_text(&font_14, 24, 107, rx_unit, RGB(139, 149, 165));
     const mf_font_t *rf = (measure_text(&font_24, rx_num) <= 68) ? &font_24 : &font_18;
-    draw_text(rf, 12, 138, rx_num, col_rx);
+    draw_text(rf, 12, 139, rx_num, col_rx);
 
-    /* Right column: Upload */
-    draw_text(&font_11, 92, 106, "↑", col_tx);
-    draw_text(&font_11, 101, 106, "上传", RGB(139, 149, 165));
-    draw_text_right(&font_11, 160, 106, tx_unit, RGB(124, 134, 150));
+    /* Right column: Upload (arrow + larger 14px unit, no redundant text) */
+    draw_text(&font_14, 92, 107, "↑", col_tx);
+    draw_text(&font_14, 104, 107, tx_unit, RGB(139, 149, 165));
     const mf_font_t *tf = (measure_text(&font_24, tx_num) <= 68) ? &font_24 : &font_18;
-    draw_text(tf, 92, 138, tx_num, col_tx);
+    draw_text(tf, 92, 139, tx_num, col_tx);
 
     draw_hline(12, 160, 150, RGB(30, 35, 43), 255);
 
@@ -2503,9 +2501,8 @@ static void render_sub_wifi_qr(const mf_state_t *st, int qr_band_idx) {
     } else {
         snprintf(ssid_disp, sizeof(ssid_disp), "%s Wi-Fi", slot->band);
     }
-    draw_text_center_ellipsis(&font_13, 86, 256, 158, ssid_disp, RGB(238, 241, 245));
-    draw_text_center(&font_13, 86, 278, "相机或微信扫码连接", RGB(139, 149, 165));
-    draw_text_center(&font_13, 86, 304, "轻点顶栏返回", RGB(90, 102, 120));
+    draw_text_center_ellipsis(&font_13, 86, 260, 158, ssid_disp, RGB(238, 241, 245));
+    draw_text_center(&font_13, 86, 294, "轻点顶栏返回", RGB(126, 136, 153));
 }
 
 static void render_page(int page, const mf_state_t *st, const struct tm *tm_now,
