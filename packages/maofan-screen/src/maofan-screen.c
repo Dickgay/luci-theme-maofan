@@ -2124,18 +2124,40 @@ static void render_page_desk(const mf_state_t *st, const struct tm *tm_now,
  * Sub-Page Renderers (Client List, Single Client Detail, Wi-Fi QR)
  * ========================================================================= */
 
+static void format_rate_bytes(float bytes_per_sec, char *num_out, size_t nsz, const char **unit_out) {
+    float b = bytes_per_sec > 0.0f ? bytes_per_sec : 0.0f;
+    if (b >= 1024.0f * 1024.0f * 1024.0f) {
+        float v = b / (1024.0f * 1024.0f * 1024.0f);
+        snprintf(num_out, nsz, v >= 10.0f ? "%.1f" : "%.2f", v);
+        *unit_out = "GB/s";
+    } else if (b >= 1024.0f * 1024.0f) {
+        float v = b / (1024.0f * 1024.0f);
+        if (v >= 100.0f) snprintf(num_out, nsz, "%.0f", v);
+        else snprintf(num_out, nsz, "%.1f", v);
+        *unit_out = "MB/s";
+    } else if (b >= 1024.0f) {
+        float v = b / 1024.0f;
+        if (v >= 100.0f) snprintf(num_out, nsz, "%.0f", v);
+        else snprintf(num_out, nsz, "%.1f", v);
+        *unit_out = "KB/s";
+    } else {
+        snprintf(num_out, nsz, "%.0f", b);
+        *unit_out = "B/s";
+    }
+}
+
 static void format_rate_compact(float bytes_per_sec, char *out, size_t sz) {
-    float bits = bytes_per_sec > 0.0f ? bytes_per_sec * 8.0f : 0.0f;
-    if (bits >= 1000.0f * 1000.0f * 1000.0f) {
-        snprintf(out, sz, "%.1fG", bits / (1000.0f * 1000.0f * 1000.0f));
-    } else if (bits >= 1000.0f * 1000.0f) {
-        float v = bits / (1000.0f * 1000.0f);
+    float b = bytes_per_sec > 0.0f ? bytes_per_sec : 0.0f;
+    if (b >= 1024.0f * 1024.0f * 1024.0f) {
+        snprintf(out, sz, "%.1fG", b / (1024.0f * 1024.0f * 1024.0f));
+    } else if (b >= 1024.0f * 1024.0f) {
+        float v = b / (1024.0f * 1024.0f);
         snprintf(out, sz, v >= 100.0f ? "%.0fM" : "%.1fM", v);
-    } else if (bits >= 1000.0f) {
-        float v = bits / 1000.0f;
+    } else if (b >= 1024.0f) {
+        float v = b / 1024.0f;
         snprintf(out, sz, v >= 10.0f ? "%.0fK" : "%.1fK", v);
-    } else if (bits >= 1.0f) {
-        snprintf(out, sz, "%.0fb", bits);
+    } else if (b >= 1.0f) {
+        snprintf(out, sz, "%.0fB", b);
     } else {
         snprintf(out, sz, "0");
     }
@@ -2357,26 +2379,26 @@ static void render_sub_client_detail(const mf_state_t *st, const char *selected_
     }
     draw_hline(12, 160, 87, RGB(30, 35, 43), 255);
 
-    /* 2. Side-by-side Live Download (left) & Upload (right) */
+    /* 2. Side-by-side Live Download (left) & Upload (right) in Byte/s (MB/s, KB/s, B/s) */
     char rx_num[16], tx_num[16];
-    const char *rx_unit = "Mbps", *tx_unit = "Mbps";
-    format_rate_bits(c->rx_bps, rx_num, sizeof(rx_num), &rx_unit);
-    format_rate_bits(c->tx_bps, tx_num, sizeof(tx_num), &tx_unit);
+    const char *rx_unit = "MB/s", *tx_unit = "MB/s";
+    format_rate_bytes(c->rx_bps, rx_num, sizeof(rx_num), &rx_unit);
+    format_rate_bytes(c->tx_bps, tx_num, sizeof(tx_num), &tx_unit);
 
     rgb_t col_rx = RGB(243, 156, 75);
     rgb_t col_tx = RGB(60, 202, 224);
 
     draw_vline(86, 96, 141, RGB(30, 35, 43), 255);
 
-    /* Left column: Download (arrow + larger 14px unit, no redundant text) */
+    /* Left column: Download (14px arrow + balanced 13px Byte/s unit) */
     draw_text(&font_14, 12, 107, "↓", col_rx);
-    draw_text(&font_14, 24, 107, rx_unit, RGB(139, 149, 165));
+    draw_text(&font_13, 24, 107, rx_unit, RGB(139, 149, 165));
     const mf_font_t *rf = (measure_text(&font_24, rx_num) <= 68) ? &font_24 : &font_18;
     draw_text(rf, 12, 139, rx_num, col_rx);
 
-    /* Right column: Upload (arrow + larger 14px unit, no redundant text) */
+    /* Right column: Upload (14px arrow + balanced 13px Byte/s unit) */
     draw_text(&font_14, 92, 107, "↑", col_tx);
-    draw_text(&font_14, 104, 107, tx_unit, RGB(139, 149, 165));
+    draw_text(&font_13, 104, 107, tx_unit, RGB(139, 149, 165));
     const mf_font_t *tf = (measure_text(&font_24, tx_num) <= 68) ? &font_24 : &font_18;
     draw_text(tf, 92, 139, tx_num, col_tx);
 
