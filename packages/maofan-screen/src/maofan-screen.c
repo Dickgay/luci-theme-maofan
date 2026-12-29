@@ -2531,11 +2531,8 @@ static void draw_client_live_chart(int x, int y, int w, int h,
     }
     float scale_top = max_v < 1024.0f ? 1024.0f : max_v * 1.15f;
 
-    /* Header row: Left "实时趋势", Right Y-axis ceiling (e.g. "28.4M/s") */
-    char top_lbl[16];
-    format_rate_compact(scale_top, top_lbl, sizeof(top_lbl));
+    /* Header row: clean left "实时趋势" (live numeric rates are already prominent right above) */
     draw_text(&font_13, x, y_top - 11, "实时趋势", RGB(139, 149, 165));
-    draw_text_right(&font_11, x + w, y_top - 11, top_lbl, RGB(126, 136, 153));
 
     /* Subtle horizontal guide lines + baseline */
     draw_hline(x, x + w, y_top, RGB(20, 24, 32), 255);
