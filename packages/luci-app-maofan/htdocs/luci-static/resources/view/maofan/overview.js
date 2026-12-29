@@ -43,7 +43,7 @@ var settingsSave = rpc.declare({
 	object: 'maofan',
 	method: 'settings_save',
 	params: ['wan', 'nav_layout', 'temp_layout', 'brand_title', 'wallpaper_mode', 'update_check',
-		'screen_enabled', 'screen_brightness', 'screen_sleep_sec', 'screen_default_page'],
+		'screen_enabled', 'screen_brightness', 'screen_sleep_sec', 'screen_default_page', 'screen_wifi_qr'],
 	expect: {}
 });
 
@@ -171,6 +171,7 @@ return view.extend({
 					args.push(opts.screen_brightness != null ? Number(opts.screen_brightness) : 120);
 					args.push(opts.screen_sleep_sec != null ? Number(opts.screen_sleep_sec) : 0);
 					args.push(opts.screen_default_page != null ? Number(opts.screen_default_page) : 0);
+					args.push(opts.screen_wifi_qr !== false);
 				}
 				return settingsSave.apply(null, args);
 			},

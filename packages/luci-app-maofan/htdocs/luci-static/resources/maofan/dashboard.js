@@ -1465,7 +1465,14 @@ function mount(root, api) {
 			makeMiniField('屏幕亮度', scBrightSelect),
 			makeMiniField('自动息屏', scSleepSelect)
 		]);
-		var scHint = el('p', 'mf-set-hint', '关闭后自动恢复原厂屏幕；息屏后轻点屏幕任意位置唤醒。');
+		var scQrCheck = document.createElement('input');
+		scQrCheck.type = 'checkbox';
+		scQrCheck.className = 'mf-set-checkbox';
+		var scQrLabel = add(el('label', 'mf-set-check-row'), [
+			scQrCheck,
+			el('span', '', '允许副屏时钟页显示主 Wi-Fi 扫码入网')
+		]);
+		var scHint = el('p', 'mf-set-hint', '关闭接管后自动恢复原厂屏幕；息屏后轻点屏幕任意位置唤醒。');
 
 		/* One-click V7 screen companion installer shown when hardware is detected but maofan-screen is not yet installed */
 		var scInstallTitle = el('span', 'mf-set-label', '检测到云帆 V7 1.47 寸副屏');
@@ -1478,7 +1485,7 @@ function mount(root, api) {
 		var scInstallWrap = add(el('div', 'mf-set-screen-box'), [scInstallHead, scInstallHint, scInstallRow]);
 		scInstallWrap.style.display = 'none';
 
-		var scBox = add(el('div', 'mf-set-screen-box'), [scHead, scGrid, scHint]);
+		var scBox = add(el('div', 'mf-set-screen-box'), [scHead, scGrid, scQrLabel, scHint]);
 		scBox.style.display = 'none';
 
 		function stopScreenInstallPoll() {
@@ -1551,7 +1558,9 @@ function mount(root, api) {
 			scPageSelect.disabled = !on;
 			scBrightSelect.disabled = !on;
 			scSleepSelect.disabled = !on;
+			scQrCheck.disabled = !on;
 			scGrid.classList.toggle('is-disabled', !on);
+			scQrLabel.classList.toggle('is-disabled', !on);
 		}
 		scEnableCheck.onchange = syncScreenControlsState;
 
@@ -1898,6 +1907,7 @@ function mount(root, api) {
 				scBrightSelect.value = br <= 45 ? '30' : (br <= 90 ? '72' : '120');
 				var sl = String(sc.sleep_sec != null ? sc.sleep_sec : 0);
 				scSleepSelect.value = (['0', '60', '300', '600', '1800'].indexOf(sl) >= 0) ? sl : '0';
+				scQrCheck.checked = sc.wifi_qr !== false;
 				syncScreenControlsState();
 			} else if (sc && sc.supported && !sc.installed) {
 				scBox.style.display = 'none';
@@ -1965,6 +1975,7 @@ function mount(root, api) {
 					payload.screen_brightness = Number(scBrightSelect.value || 120);
 					payload.screen_sleep_sec = Number(scSleepSelect.value || 0);
 					payload.screen_default_page = Number(scPageSelect.value || 0);
+					payload.screen_wifi_qr = !!scQrCheck.checked;
 				}
 				var res = await api.settingsSave(payload);
 				if (!res || res.ok === false)

@@ -1796,13 +1796,15 @@ function detect_screen_settings() {
 			running: false,
 			brightness: 120,
 			sleep_sec: 0,
-			default_page: 0
+			default_page: 0,
+			wifi_qr: true
 		};
 	}
 	let en = (cfg.get('maofan_screen', 'main', 'enabled') ?? '1') != '0';
 	let br = int(cfg.get('maofan_screen', 'main', 'brightness') ?? '120') || 120;
 	let sl = int(cfg.get('maofan_screen', 'main', 'sleep_sec') ?? '0') || 0;
 	let pg = int(cfg.get('maofan_screen', 'main', 'default_page') ?? '0') || 0;
+	let qr = (cfg.get('maofan_screen', 'main', 'wifi_qr') ?? '1') != '0';
 	if (br < 5) br = 5;
 	if (br > 120) br = 120;
 	if (sl < 0) sl = 0;
@@ -1821,7 +1823,8 @@ function detect_screen_settings() {
 		running,
 		brightness: br,
 		sleep_sec: sl,
-		default_page: pg
+		default_page: pg,
+		wifi_qr: qr
 	};
 }
 

@@ -131,6 +131,10 @@ if (exists(req, 'screen_enabled') && req.screen_enabled != null && fs.access('/u
 	let prev_sc_br = trim('' + (cfg.get('maofan_screen', 'main', 'brightness') ?? ''));
 	let prev_sc_sl = trim('' + (cfg.get('maofan_screen', 'main', 'sleep_sec') ?? ''));
 	let prev_sc_pg = trim('' + (cfg.get('maofan_screen', 'main', 'default_page') ?? ''));
+	let prev_sc_qr = trim('' + (cfg.get('maofan_screen', 'main', 'wifi_qr') ?? ''));
+	let sc_qr = (exists(req, 'screen_wifi_qr') && req.screen_wifi_qr != null)
+		? ((req.screen_wifi_qr === false || req.screen_wifi_qr === 0 || req.screen_wifi_qr === '0') ? '0' : '1')
+		: (prev_sc_qr == '0' ? '0' : '1');
 
 	if (!cfg.get('maofan_screen', 'main'))
 		cfg.set('maofan_screen', 'main', 'main');
@@ -138,6 +142,7 @@ if (exists(req, 'screen_enabled') && req.screen_enabled != null && fs.access('/u
 	cfg.set('maofan_screen', 'main', 'brightness', '' + sc_br);
 	cfg.set('maofan_screen', 'main', 'sleep_sec', '' + sc_sl);
 	cfg.set('maofan_screen', 'main', 'default_page', '' + sc_pg);
+	cfg.set('maofan_screen', 'main', 'wifi_qr', sc_qr);
 
 	if (!cfg.commit('maofan_screen'))
 		reply({ ok: false, error: '保存副屏配置失败，请检查只读文件系统或权限' });
@@ -150,7 +155,7 @@ if (exists(req, 'screen_enabled') && req.screen_enabled != null && fs.access('/u
 		}
 	}
 
-	let sc_changed = (prev_sc_en != sc_en || prev_sc_br != ('' + sc_br) || prev_sc_sl != ('' + sc_sl) || prev_sc_pg != ('' + sc_pg));
+	let sc_changed = (prev_sc_en != sc_en || prev_sc_br != ('' + sc_br) || prev_sc_sl != ('' + sc_sl) || prev_sc_pg != ('' + sc_pg) || (prev_sc_qr != '' ? prev_sc_qr : '1') != sc_qr);
 	if (sc_en == '1') {
 		if (sc_changed || !sc_running) {
 			system('/bin/sh -c \'(/etc/init.d/maofan-screen enable >/dev/null 2>&1; /etc/init.d/maofan-screen restart >/dev/null 2>&1) </dev/null >/dev/null 2>&1 &\'');
@@ -168,7 +173,8 @@ if (exists(req, 'screen_enabled') && req.screen_enabled != null && fs.access('/u
 		running: sc_en == '1',
 		brightness: sc_br,
 		sleep_sec: sc_sl,
-		default_page: sc_pg
+		default_page: sc_pg,
+		wifi_qr: sc_qr == '1'
 	};
 }
 

@@ -38,7 +38,8 @@
 #define SCR_H 320
 #define HIST_LEN 24
 #define NUM_PAGES 4
-#define MAX_CLIENTS 32
+#define MAX_CLIENTS 128
+#define QR_AUTO_EXIT_SEC 60.0
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -581,6 +582,7 @@ typedef struct {
     uint64_t detail_prev_rx;     /* client download bytes (router TX) */
     uint64_t detail_prev_tx;     /* client upload bytes (router RX) */
     double detail_prev_ts;
+    double detail_last_resolve;
     bool detail_has_prev;
     bool detail_live_valid;
     float detail_rx_bps;
@@ -589,6 +591,7 @@ typedef struct {
     float detail_tx_hist[DETAIL_HIST_LEN];
 
     /* Main Wi-Fi QR Codes ([0]=5G, [1]=2.4G) */
+    bool disable_wifi_qr;
     mf_wifi_qr_t wifi_qr[2];
 
     /* CPU /proc/stat delta */
@@ -1225,19 +1228,50 @@ static bool parse_uci_option_line(const char *line, char *key_out, size_t ksz, c
     key_out[ki] = '\0';
     if (!ki) return false;
     while (*s == ' ' || *s == '\t') s++;
-    if (!*s || *s == '\r' || *s == '\n') { val_out[0] = '\0'; return true; }
-    char quote = 0;
-    if (*s == '\'' || *s == '"') { quote = *s++; }
+    if (!*s || *s == '\r' || *s == '\n' || *s == '#') { val_out[0] = '\0'; return true; }
+
+    /* Full POSIX/UCI shell-concatenated quoting: handles 'Tom'\''s Home', "a\"b", unquoted tokens */
     size_t vi = 0;
+    size_t last_nonspace_len = 0;
+    bool had_quote = false;
     while (*s && *s != '\r' && *s != '\n' && vi + 1 < vsz) {
-        if (quote) {
-            if (*s == quote) break;
-            if (quote == '"' && *s == '\\' && s[1]) s++;
+        if (*s == '\'') {
+            had_quote = true;
+            s++;
+            while (*s && *s != '\'' && *s != '\r' && *s != '\n' && vi + 1 < vsz) {
+                val_out[vi++] = *s++;
+            }
+            if (*s == '\'') s++;
+            last_nonspace_len = vi;
+        } else if (*s == '"') {
+            had_quote = true;
+            s++;
+            while (*s && *s != '"' && *s != '\r' && *s != '\n' && vi + 1 < vsz) {
+                if (*s == '\\' && s[1] && s[1] != '\r' && s[1] != '\n') s++;
+                val_out[vi++] = *s++;
+            }
+            if (*s == '"') s++;
+            last_nonspace_len = vi;
+        } else if (*s == '\\' && s[1] && s[1] != '\r' && s[1] != '\n') {
+            had_quote = true;
+            s++;
+            val_out[vi++] = *s++;
+            last_nonspace_len = vi;
+        } else if (*s == '#' && (vi == 0 || isspace((unsigned char)s[-1]))) {
+            break;
+        } else if (isspace((unsigned char)*s)) {
+            if (had_quote) {
+                /* In UCI, whitespace after a quoted token ends the option value (trailing comment/spaces) */
+                break;
+            }
+            val_out[vi++] = *s++;
+        } else {
+            val_out[vi++] = *s++;
+            last_nonspace_len = vi;
         }
-        val_out[vi++] = *s++;
     }
-    if (!quote) {
-        while (vi > 0 && isspace((unsigned char)val_out[vi - 1])) vi--;
+    if (!had_quote) {
+        vi = last_nonspace_len;
     }
     val_out[vi] = '\0';
     return true;
@@ -1464,13 +1498,14 @@ static int cmp_clients_desc(const void *a, const void *b) {
 static void poll_online_clients(mf_state_t *st) {
     mf_client_t list[MAX_CLIENTS];
     int cnt = 0;
+    int total_online = 0;
 
     /* 1. Active LAN clients from /proc/net/arp (flags 0x2 on br-lan) */
     FILE *fp = fopen("/proc/net/arp", "r");
     if (!fp) return;
     char line[256];
     if (fgets(line, sizeof(line), fp)) {
-        while (fgets(line, sizeof(line), fp) && cnt < MAX_CLIENTS) {
+        while (fgets(line, sizeof(line), fp)) {
             char ip[64], hw[16], flags[16], mac[32], mask[16], dev[32];
             if (sscanf(line, "%63s %15s %15s %31s %15s %31s",
                        ip, hw, flags, mac, mask, dev) == 6) {
@@ -1483,18 +1518,21 @@ static void poll_online_clients(mf_state_t *st) {
                         if (strcmp(list[j].mac, lmac) == 0) { dup = true; break; }
                     }
                     if (!dup) {
-                        memset(&list[cnt], 0, sizeof(list[cnt]));
-                        snprintf(list[cnt].mac, sizeof(list[cnt].mac), "%s", lmac);
-                        snprintf(list[cnt].ip, sizeof(list[cnt].ip), "%s", ip);
-                        snprintf(list[cnt].name, sizeof(list[cnt].name), "%s", ip);
-                        cnt++;
+                        total_online++;
+                        if (cnt < MAX_CLIENTS) {
+                            memset(&list[cnt], 0, sizeof(list[cnt]));
+                            snprintf(list[cnt].mac, sizeof(list[cnt].mac), "%s", lmac);
+                            snprintf(list[cnt].ip, sizeof(list[cnt].ip), "%s", ip);
+                            snprintf(list[cnt].name, sizeof(list[cnt].name), "%s", ip);
+                            cnt++;
+                        }
                     }
                 }
             }
         }
     }
     fclose(fp);
-    st->online_clients = cnt;
+    st->online_clients = total_online;
 
     if (cnt == 0) {
         st->client_count = 0;
@@ -1735,6 +1773,18 @@ static void detail_seed_history(mf_state_t *st, const char *mac) {
 
     char *hbuf = read_file_buf("/tmp/maofan-history.json", 196608, NULL);
     if (!hbuf) return;
+
+    double step_sec = 0.0;
+    if (!json_get_double(hbuf, "device_interval", &step_sec) || step_sec < 0.5) {
+        if (!json_get_double(hbuf, "interval", &step_sec) || step_sec < 0.5) {
+            step_sec = 3.0;
+        }
+    }
+    double dev_updated = 0.0;
+    if (!json_get_double(hbuf, "device_updated", &dev_updated) || dev_updated <= 0.0) {
+        json_get_double(hbuf, "updated", &dev_updated);
+    }
+
     const char *devs_s = strstr(hbuf, "\"devices\"");
     const char *devs_obj = devs_s ? strchr(devs_s, '{') : NULL;
     const char *devs_end = devs_obj ? json_find_obj_end(devs_obj) : NULL;
@@ -1745,13 +1795,22 @@ static void detail_seed_history(mf_state_t *st, const char *mac) {
         const char *ob = mp ? strchr(mp, '{') : NULL;
         const char *cb = (ob && ob < devs_end) ? json_find_obj_end(ob) : NULL;
         if (ob && cb && cb <= devs_end) {
+            if (dev_updated <= 0.0) {
+                char dtmp[1024];
+                size_t dlen = (size_t)(cb - ob + 1);
+                if (dlen < sizeof(dtmp)) {
+                    memcpy(dtmp, ob, dlen);
+                    dtmp[dlen] = '\0';
+                    json_get_double(dtmp, "seen", &dev_updated);
+                }
+            }
             const char *hs = find_in_range(ob, cb, "\"history\"");
             const char *lb = hs ? strchr(hs, '[') : NULL;
-            if (lb && lb < cb) {
-                float tmp_rx[DETAIL_HIST_LEN], tmp_tx[DETAIL_HIST_LEN];
+            if (lb && lb < cb && dev_updated > 0.0) {
+                float tmp_rx[64], tmp_tx[64];
                 int n = 0;
                 const char *p = lb + 1;
-                while (p < cb && *p && n < DETAIL_HIST_LEN) {
+                while (p < cb && *p && n < 64) {
                     while (p < cb && *p && *p != '[' && *p != ']') p++;
                     if (p >= cb || *p != '[') break;
                     char *end = NULL;
@@ -1766,11 +1825,28 @@ static void detail_seed_history(mf_state_t *st, const char *mac) {
                     while (p < cb && *p && *p != ']') p++;
                     if (p < cb && *p == ']') p++;
                 }
-                if (n > 0) {
-                    int off = DETAIL_HIST_LEN - n;
-                    for (int i = 0; i < n; i++) {
-                        st->detail_rx_hist[off + i] = tmp_rx[i];
-                        st->detail_tx_hist[off + i] = tmp_tx[i];
+                double now_epoch = (double)time(NULL);
+                double base_age = now_epoch - dev_updated;
+                if (base_age < 0.0) base_age = 0.0;
+                if (n > 0 && base_age <= (double)(DETAIL_HIST_LEN - 1) + 0.5) {
+                    if (n == 1) {
+                        int slot = DETAIL_HIST_LEN - 1 - (int)(base_age + 0.5);
+                        if (slot >= 0 && slot < DETAIL_HIST_LEN) {
+                            st->detail_rx_hist[slot] = tmp_rx[0];
+                            st->detail_tx_hist[slot] = tmp_tx[0];
+                        }
+                    } else {
+                        for (int s = 0; s < DETAIL_HIST_LEN; s++) {
+                            double age_s = (double)(DETAIL_HIST_LEN - 1 - s);
+                            double idx_f = (double)(n - 1) - (age_s - base_age) / step_sec;
+                            if (idx_f < 0.0 || idx_f > (double)(n - 1)) continue;
+                            int lo = (int)floor(idx_f);
+                            int hi = lo + 1;
+                            if (hi >= n) hi = n - 1;
+                            float frac = (float)(idx_f - (double)lo);
+                            st->detail_rx_hist[s] = tmp_rx[lo] + (tmp_rx[hi] - tmp_rx[lo]) * frac;
+                            st->detail_tx_hist[s] = tmp_tx[lo] + (tmp_tx[hi] - tmp_tx[lo]) * frac;
+                        }
                     }
                 }
             }
@@ -1779,25 +1855,13 @@ static void detail_seed_history(mf_state_t *st, const char *mac) {
     free(hbuf);
 }
 
-static void detail_resolve_target(mf_state_t *st, const char *mac, bool reset_hist) {
-    st->detail_mode = 0;
-    st->detail_if_cnt = 0;
-    st->detail_has_prev = false;
-    st->detail_live_valid = false;
-    st->detail_rx_bps = 0.0f;
-    st->detail_tx_bps = 0.0f;
-    if (!mac || !is_safe_mac_str(mac)) {
-        st->detail_mac[0] = '\0';
-        if (reset_hist) {
-            memset(st->detail_rx_hist, 0, sizeof(st->detail_rx_hist));
-            memset(st->detail_tx_hist, 0, sizeof(st->detail_tx_hist));
-        }
-        return;
-    }
-    str_tolower_copy(st->detail_mac, sizeof(st->detail_mac), mac);
-    if (reset_hist) {
-        detail_seed_history(st, st->detail_mac);
-    }
+static void detail_probe_target(const char *mac, int *mode_out, int *if_cnt_out,
+                                char ifaces_out[2][24], char sta_macs_out[2][20]) {
+    *mode_out = 0;
+    *if_cnt_out = 0;
+    memset(ifaces_out, 0, sizeof(char) * 2 * 24);
+    memset(sta_macs_out, 0, sizeof(char) * 2 * 20);
+    if (!mac || !is_safe_mac_str(mac)) return;
 
     /* 1. Try Wi-Fi stations (supports both standard MAC and Wi-Fi 7 MLO mld_addr -> link_mac) */
     const char *iwinfo = access("/usr/bin/iwinfo", X_OK) == 0 ? "/usr/bin/iwinfo" :
@@ -1805,7 +1869,7 @@ static void detail_resolve_target(mf_state_t *st, const char *mac, bool reset_hi
     DIR *dir = opendir("/sys/class/net/br-lan/brif");
     if (dir && iwinfo) {
         struct dirent *de;
-        while ((de = readdir(dir)) != NULL && st->detail_if_cnt < 2) {
+        while ((de = readdir(dir)) != NULL && *if_cnt_out < 2) {
             if (de->d_name[0] == '.' || !is_safe_iface_name(de->d_name)) continue;
             if (!is_wireless_netdev(de->d_name)) continue;
             char cmd[96];
@@ -1818,7 +1882,7 @@ static void detail_resolve_target(mf_state_t *st, const char *mac, bool reset_hi
                 char tok[32];
                 if (line[0] != ' ' && line[0] != '\t' && sscanf(line, "%31s", tok) == 1 && is_safe_mac_str(tok)) {
                     str_tolower_copy(cur_link, sizeof(cur_link), tok);
-                    if (strcmp(cur_link, st->detail_mac) == 0) {
+                    if (strcmp(cur_link, mac) == 0) {
                         matched = true;
                         break;
                     }
@@ -1831,7 +1895,7 @@ static void detail_resolve_target(mf_state_t *st, const char *mac, bool reset_hi
                         if (sscanf(mp, "%31s", tok) == 1 && is_safe_mac_str(tok)) {
                             char lm[20];
                             str_tolower_copy(lm, sizeof(lm), tok);
-                            if (strcmp(lm, st->detail_mac) == 0) {
+                            if (strcmp(lm, mac) == 0) {
                                 matched = true;
                                 break;
                             }
@@ -1841,9 +1905,9 @@ static void detail_resolve_target(mf_state_t *st, const char *mac, bool reset_hi
             }
             pclose(fp);
             if (matched && cur_link[0]) {
-                int idx = st->detail_if_cnt++;
-                snprintf(st->detail_ifaces[idx], sizeof(st->detail_ifaces[idx]), "%s", de->d_name);
-                snprintf(st->detail_sta_macs[idx], sizeof(st->detail_sta_macs[idx]), "%s", cur_link);
+                int idx = (*if_cnt_out)++;
+                snprintf(ifaces_out[idx], 24, "%s", de->d_name);
+                snprintf(sta_macs_out[idx], 20, "%s", cur_link);
             }
         }
         closedir(dir);
@@ -1851,8 +1915,18 @@ static void detail_resolve_target(mf_state_t *st, const char *mac, bool reset_hi
         closedir(dir);
     }
 
-    if (st->detail_if_cnt > 0) {
-        st->detail_mode = 1;
+    if (*if_cnt_out > 0) {
+        /* Deterministic order by interface name so topology comparisons are stable */
+        if (*if_cnt_out == 2 && strcmp(ifaces_out[0], ifaces_out[1]) > 0) {
+            char ti[24], tm[20];
+            memcpy(ti, ifaces_out[0], sizeof(ti));
+            memcpy(ifaces_out[0], ifaces_out[1], sizeof(ti));
+            memcpy(ifaces_out[1], ti, sizeof(ti));
+            memcpy(tm, sta_macs_out[0], sizeof(tm));
+            memcpy(sta_macs_out[0], sta_macs_out[1], sizeof(tm));
+            memcpy(sta_macs_out[1], tm, sizeof(tm));
+        }
+        *mode_out = 1;
         return;
     }
 
@@ -1862,18 +1936,25 @@ static void detail_resolve_target(mf_state_t *st, const char *mac, bool reset_hi
         char line[256];
         char target_port[24] = "";
         int port_mac_cnt = 0;
-        char fdb_macs[64][20];
-        char fdb_ports[64][24];
+        char fdb_macs[128][20];
+        char fdb_ports[128][24];
         int fdb_n = 0;
-        while (fgets(line, sizeof(line), fp) && fdb_n < 64) {
+        while (fgets(line, sizeof(line), fp) && fdb_n < 128) {
             if (strstr(line, "permanent") || strstr(line, "self")) continue;
             char fmac[32], dev_kw[16], port[32];
             if (sscanf(line, "%31s %15s %31s", fmac, dev_kw, port) == 3 &&
                 strcmp(dev_kw, "dev") == 0 && is_safe_mac_str(fmac) && is_safe_iface_name(port)) {
                 if (is_wireless_netdev(port)) continue;
-                str_tolower_copy(fdb_macs[fdb_n], sizeof(fdb_macs[fdb_n]), fmac);
+                char lm[20];
+                str_tolower_copy(lm, sizeof(lm), fmac);
+                bool dup = false;
+                for (int i = 0; i < fdb_n; i++) {
+                    if (strcmp(fdb_macs[i], lm) == 0 && strcmp(fdb_ports[i], port) == 0) { dup = true; break; }
+                }
+                if (dup) continue;
+                snprintf(fdb_macs[fdb_n], sizeof(fdb_macs[fdb_n]), "%s", lm);
                 snprintf(fdb_ports[fdb_n], sizeof(fdb_ports[fdb_n]), "%s", port);
-                if (strcmp(fdb_macs[fdb_n], st->detail_mac) == 0) {
+                if (strcmp(lm, mac) == 0) {
                     snprintf(target_port, sizeof(target_port), "%s", port);
                 }
                 fdb_n++;
@@ -1885,12 +1966,46 @@ static void detail_resolve_target(mf_state_t *st, const char *mac, bool reset_hi
                 if (strcmp(fdb_ports[i], target_port) == 0) port_mac_cnt++;
             }
             if (port_mac_cnt == 1) {
-                st->detail_mode = 2;
-                st->detail_if_cnt = 1;
-                snprintf(st->detail_ifaces[0], sizeof(st->detail_ifaces[0]), "%s", target_port);
+                *mode_out = 2;
+                *if_cnt_out = 1;
+                snprintf(ifaces_out[0], 24, "%s", target_port);
             }
         }
     }
+}
+
+static bool detail_target_same(const mf_state_t *st, int mode, int if_cnt,
+                               char ifaces[2][24], char sta_macs[2][20]) {
+    if (st->detail_mode != mode || st->detail_if_cnt != if_cnt) return false;
+    for (int i = 0; i < if_cnt; i++) {
+        if (strcmp(st->detail_ifaces[i], ifaces[i]) != 0) return false;
+        if (mode == 1 && strcmp(st->detail_sta_macs[i], sta_macs[i]) != 0) return false;
+    }
+    return true;
+}
+
+static void detail_resolve_target(mf_state_t *st, const char *mac, bool reset_hist) {
+    st->detail_mode = 0;
+    st->detail_if_cnt = 0;
+    st->detail_has_prev = false;
+    st->detail_live_valid = false;
+    st->detail_rx_bps = 0.0f;
+    st->detail_tx_bps = 0.0f;
+    st->detail_last_resolve = mono_now();
+    if (!mac || !is_safe_mac_str(mac)) {
+        st->detail_mac[0] = '\0';
+        if (reset_hist) {
+            memset(st->detail_rx_hist, 0, sizeof(st->detail_rx_hist));
+            memset(st->detail_tx_hist, 0, sizeof(st->detail_tx_hist));
+        }
+        return;
+    }
+    str_tolower_copy(st->detail_mac, sizeof(st->detail_mac), mac);
+    if (reset_hist) {
+        detail_seed_history(st, st->detail_mac);
+    }
+    detail_probe_target(st->detail_mac, &st->detail_mode, &st->detail_if_cnt,
+                        st->detail_ifaces, st->detail_sta_macs);
 }
 
 static void poll_selected_client_1s(mf_state_t *st, const char *selected_mac) {
@@ -1901,10 +2016,28 @@ static void poll_selected_client_1s(mf_state_t *st, const char *selected_mac) {
         st->detail_live_valid = false;
         return;
     }
+    double now = mono_now();
     bool newly_selected = (strcmp(st->detail_mac, selected_mac) != 0);
     if (newly_selected) {
         detail_resolve_target(st, selected_mac, true);
+    } else if ((now - st->detail_last_resolve) >= 5.0) {
+        /* Low-frequency topology recheck: catch MLO 2nd-link join or wired port becoming shared */
+        int nm = 0, nc = 0;
+        char nif[2][24], nmac[2][20];
+        detail_probe_target(st->detail_mac, &nm, &nc, nif, nmac);
+        st->detail_last_resolve = now;
+        if (!detail_target_same(st, nm, nc, nif, nmac)) {
+            st->detail_mode = nm;
+            st->detail_if_cnt = nc;
+            memcpy(st->detail_ifaces, nif, sizeof(st->detail_ifaces));
+            memcpy(st->detail_sta_macs, nmac, sizeof(st->detail_sta_macs));
+            st->detail_has_prev = false;
+            if (nm == 0) {
+                st->detail_live_valid = false;
+            }
+        }
     }
+
     if (st->detail_mode == 0 || st->detail_if_cnt <= 0) {
         /* Fallback for shared-switch wired ports: push latest collector sample each tick */
         if (!newly_selected) {
@@ -1945,7 +2078,7 @@ static void poll_selected_client_1s(mf_state_t *st, const char *selected_mac) {
     }
     if (!ok) return;
 
-    double now = mono_now();
+    now = mono_now();
     if (st->detail_has_prev) {
         double dt = now - st->detail_prev_ts;
         if (dt >= 0.25 && dt <= 10.0 && sum_rx >= st->detail_prev_rx && sum_tx >= st->detail_prev_tx) {
@@ -2346,10 +2479,12 @@ static void render_page_desk(const mf_state_t *st, const struct tm *tm_now,
                              int brightness_pct, bool flash_brightness) {
     fb_clear(RGB(0, 0, 0));
 
-    /* Top-left crisp near-white MaoFan Cat Logo + soft-silver 云帆 V7 + top-right Wi-Fi QR hint */
+    /* Top-left crisp near-white MaoFan Cat Logo + soft-silver 云帆 V7 + optional top-right Wi-Fi QR hint */
     draw_icon(&icon_cat_hdr, 12, 10, RGB(238, 241, 245), 255);
     draw_text(&font_14, 34, 24, "云帆 V7", RGB(163, 174, 191));
-    draw_icon(&icon_qr, 144, 11, RGB(163, 174, 191), 255);
+    if (!st->disable_wifi_qr) {
+        draw_icon(&icon_qr, 144, 11, RGB(163, 174, 191), 255);
+    }
     draw_hline(12, 160, 34, RGB(30, 35, 43), 255);
 
     /* Center Massive 68px Stacked Clock (no orange dot) */
@@ -2900,6 +3035,7 @@ static void fill_demo_state(mf_state_t *st) {
     }
 
     /* Seed demo 5G & 2.4G Wi-Fi QR codes */
+    st->disable_wifi_qr = false;
     update_wifi_qr_slot(&st->wifi_qr[0], "5G", "GL-VB7200BE-7d0-5G", "maofan-demo-2026", false);
     update_wifi_qr_slot(&st->wifi_qr[1], "2.4G", "GL-VB7200BE-7d0", "maofan-demo-2026", false);
 }
@@ -2982,23 +3118,25 @@ int main(int argc, char **argv) {
     int page = 0;
     int rotate_deg = 0;
     bool flip_touch = false;
+    bool allow_wifi_qr = true;
     const char *dump_demo_dir = NULL;
     const char *dump_live_dir = NULL;
 
     load_openwrt_tz();
 
     int opt;
-    while ((opt = getopt(argc, argv, "b:s:p:r:fD:L:h")) != -1) {
+    while ((opt = getopt(argc, argv, "b:s:p:q:r:fD:L:h")) != -1) {
         switch (opt) {
             case 'b': brightness = atoi(optarg); break;
             case 's': sleep_sec = atoi(optarg); break;
             case 'p': page = atoi(optarg) % NUM_PAGES; if (page < 0) page = 0; break;
+            case 'q': allow_wifi_qr = (atoi(optarg) != 0); break;
             case 'r': rotate_deg = atoi(optarg); break;
             case 'f': flip_touch = true; break;
             case 'D': dump_demo_dir = optarg; break;
             case 'L': dump_live_dir = optarg; break;
             default:
-                fprintf(stderr, "Usage: %s [-b brightness] [-s sleep_sec] [-p page] [-r 0|180] [-f] [-D demo_dir] [-L live_dir]\n", argv[0]);
+                fprintf(stderr, "Usage: %s [-b brightness] [-s sleep_sec] [-p page] [-q 0|1] [-r 0|180] [-f] [-D demo_dir] [-L live_dir]\n", argv[0]);
                 return 1;
         }
     }
@@ -3043,6 +3181,7 @@ int main(int argc, char **argv) {
     if (dump_live_dir) {
         mf_state_t st;
         memset(&st, 0, sizeof(st));
+        st.disable_wifi_qr = !allow_wifi_qr;
         st.cpu_cores = (int)sysconf(_SC_NPROCESSORS_ONLN);
         if (st.cpu_cores < 1) st.cpu_cores = 1;
         st.gw_latency_ms = -1.0f;
@@ -3075,7 +3214,7 @@ int main(int argc, char **argv) {
     }
 
 #ifndef __linux__
-    (void)brightness; (void)sleep_sec; (void)page; (void)rotate_deg; (void)flip_touch;
+    (void)brightness; (void)sleep_sec; (void)page; (void)rotate_deg; (void)flip_touch; (void)allow_wifi_qr;
     (void)on_signal; (void)bl_set; (void)flush_to_fb; (void)g_fb_fd; (void)g_bl_max;
     (void)poll_selected_client_1s;
     fprintf(stderr, "Live framebuffer mode requires Linux. Use -D <dir> on macOS for preview.\n");
@@ -3139,6 +3278,7 @@ int main(int argc, char **argv) {
 
     mf_state_t st;
     memset(&st, 0, sizeof(st));
+    st.disable_wifi_qr = !allow_wifi_qr;
     st.cpu_cores = (int)sysconf(_SC_NPROCESSORS_ONLN);
     if (st.cpu_cores < 1) st.cpu_cores = 1;
     st.gw_latency_ms = -1.0f;
@@ -3174,8 +3314,15 @@ int main(int argc, char **argv) {
     while (g_running) {
         double now = mono_now();
 
-        /* Idle auto-sleep */
+        /* Auto-exit Wi-Fi QR sub-page after 60s of inactivity */
+        if (screen_on && subpage == SUB_WIFI_QR && (now - last_touch) >= QR_AUTO_EXIT_SEC) {
+            subpage = SUB_NONE;
+            need_redraw = true;
+        }
+
+        /* Idle auto-sleep (exit Wi-Fi QR before sleeping so wake never shows stale QR) */
         if (sleep_sec > 0 && screen_on && (now - last_touch) >= (double)sleep_sec) {
+            if (subpage == SUB_WIFI_QR) subpage = SUB_NONE;
             screen_on = false;
             need_backlight_on = false;
             bl_set(brightness, false);
@@ -3343,8 +3490,8 @@ int main(int argc, char **argv) {
                                         need_redraw = true;
                                     }
                                 } else if (page == 3) {
-                                    if (ty <= 48) {
-                                        /* Entire top bar opens Wi-Fi QR sub-page */
+                                    if (ty <= 48 && !st.disable_wifi_qr) {
+                                        /* Entire top bar opens Wi-Fi QR sub-page when allowed */
                                         poll_wifi_qr_config(&st);
                                         qr_band_idx = (st.wifi_qr[0].valid && st.wifi_qr[0].qr_ok) ? 0 : 1;
                                         subpage = SUB_WIFI_QR;
