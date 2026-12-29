@@ -8,6 +8,7 @@
 
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -570,6 +571,20 @@ typedef struct {
     /* Online LAN Clients (for Page 0 drilldown) */
     mf_client_t clients[MAX_CLIENTS];
     int client_count;
+
+    /* 1-second direct kernel live sampler for active SUB_CLIENT_DETAIL */
+    char detail_mac[20];
+    int detail_mode;             /* 0=history.json fallback, 1=wifi(iw station get), 2=wired(sysfs) */
+    int detail_if_cnt;
+    char detail_ifaces[2][24];
+    char detail_sta_macs[2][20];
+    uint64_t detail_prev_rx;     /* client download bytes (router TX) */
+    uint64_t detail_prev_tx;     /* client upload bytes (router RX) */
+    double detail_prev_ts;
+    bool detail_has_prev;
+    bool detail_live_valid;
+    float detail_rx_bps;
+    float detail_tx_bps;
 
     /* Main Wi-Fi QR Codes ([0]=5G, [1]=2.4G) */
     mf_wifi_qr_t wifi_qr[2];
@@ -1680,6 +1695,222 @@ static void poll_online_clients(mf_state_t *st) {
     st->client_count = cnt;
 }
 
+static bool is_safe_iface_name(const char *s) {
+    if (!s || !s[0] || strlen(s) > 20) return false;
+    for (const char *p = s; *p; p++) {
+        if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-' && *p != '.') return false;
+    }
+    return true;
+}
+
+static bool is_safe_mac_str(const char *s) {
+    if (!s || strlen(s) != 17) return false;
+    for (int i = 0; i < 17; i++) {
+        if ((i % 3) == 2) {
+            if (s[i] != ':') return false;
+        } else {
+            if (!isxdigit((unsigned char)s[i])) return false;
+        }
+    }
+    return true;
+}
+
+static bool is_wireless_netdev(const char *dev) {
+    char p1[96], p2[96];
+    snprintf(p1, sizeof(p1), "/sys/class/net/%s/wireless", dev);
+    snprintf(p2, sizeof(p2), "/sys/class/net/%s/phy80211", dev);
+    return (access(p1, F_OK) == 0 || access(p2, F_OK) == 0 || strncmp(dev, "ra", 2) == 0);
+}
+
+static bool detail_read_wifi_link_bytes(const char *iface, const char *sta_mac,
+                                        uint64_t *rx_out, uint64_t *tx_out) {
+    if (!is_safe_iface_name(iface) || !is_safe_mac_str(sta_mac)) return false;
+    const char *iw = access("/usr/sbin/iw", X_OK) == 0 ? "/usr/sbin/iw" :
+                     (access("/sbin/iw", X_OK) == 0 ? "/sbin/iw" : NULL);
+    if (!iw) return false;
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "%s dev %s station get %s 2>/dev/null", iw, iface, sta_mac);
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return false;
+    char line[256];
+    bool got_rx = false, got_tx = false;
+    unsigned long long sta_rx = 0, sta_tx = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (sscanf(s, "rx bytes: %llu", &sta_rx) == 1) got_rx = true;
+        else if (sscanf(s, "tx bytes: %llu", &sta_tx) == 1) got_tx = true;
+    }
+    pclose(fp);
+    if (!got_rx || !got_tx) return false;
+    /* AP tx bytes = client download (rx); AP rx bytes = client upload (tx) */
+    *rx_out = (uint64_t)sta_tx;
+    *tx_out = (uint64_t)sta_rx;
+    return true;
+}
+
+static void detail_resolve_target(mf_state_t *st, const char *mac) {
+    st->detail_mode = 0;
+    st->detail_if_cnt = 0;
+    st->detail_has_prev = false;
+    st->detail_live_valid = false;
+    st->detail_rx_bps = 0.0f;
+    st->detail_tx_bps = 0.0f;
+    if (!mac || !is_safe_mac_str(mac)) {
+        st->detail_mac[0] = '\0';
+        return;
+    }
+    str_tolower_copy(st->detail_mac, sizeof(st->detail_mac), mac);
+
+    /* 1. Try Wi-Fi stations (supports both standard MAC and Wi-Fi 7 MLO mld_addr -> link_mac) */
+    const char *iwinfo = access("/usr/bin/iwinfo", X_OK) == 0 ? "/usr/bin/iwinfo" :
+                         (access("/sbin/iwinfo", X_OK) == 0 ? "/sbin/iwinfo" : NULL);
+    DIR *dir = opendir("/sys/class/net/br-lan/brif");
+    if (dir && iwinfo) {
+        struct dirent *de;
+        while ((de = readdir(dir)) != NULL && st->detail_if_cnt < 2) {
+            if (de->d_name[0] == '.' || !is_safe_iface_name(de->d_name)) continue;
+            if (!is_wireless_netdev(de->d_name)) continue;
+            char cmd[96];
+            snprintf(cmd, sizeof(cmd), "%s %s assoclist 2>/dev/null", iwinfo, de->d_name);
+            FILE *fp = popen(cmd, "r");
+            if (!fp) continue;
+            char line[256], cur_link[20] = "";
+            bool matched = false;
+            while (fgets(line, sizeof(line), fp)) {
+                char tok[32];
+                if (line[0] != ' ' && line[0] != '\t' && sscanf(line, "%31s", tok) == 1 && is_safe_mac_str(tok)) {
+                    str_tolower_copy(cur_link, sizeof(cur_link), tok);
+                    if (strcmp(cur_link, st->detail_mac) == 0) {
+                        matched = true;
+                        break;
+                    }
+                } else if (cur_link[0]) {
+                    const char *mp = strstr(line, "mld addr:");
+                    if (!mp) mp = strstr(line, "MLD addr:");
+                    if (mp) {
+                        mp += 9;
+                        while (*mp == ' ' || *mp == '\t') mp++;
+                        if (sscanf(mp, "%31s", tok) == 1 && is_safe_mac_str(tok)) {
+                            char lm[20];
+                            str_tolower_copy(lm, sizeof(lm), tok);
+                            if (strcmp(lm, st->detail_mac) == 0) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            pclose(fp);
+            if (matched && cur_link[0]) {
+                int idx = st->detail_if_cnt++;
+                snprintf(st->detail_ifaces[idx], sizeof(st->detail_ifaces[idx]), "%s", de->d_name);
+                snprintf(st->detail_sta_macs[idx], sizeof(st->detail_sta_macs[idx]), "%s", cur_link);
+            }
+        }
+        closedir(dir);
+    } else if (dir) {
+        closedir(dir);
+    }
+
+    if (st->detail_if_cnt > 0) {
+        st->detail_mode = 1;
+        return;
+    }
+
+    /* 2. Try exclusive 1-to-1 wired bridge port via `bridge fdb show br br-lan` */
+    FILE *fp = popen("bridge fdb show br br-lan 2>/dev/null", "r");
+    if (fp) {
+        char line[256];
+        char target_port[24] = "";
+        int port_mac_cnt = 0;
+        char fdb_macs[64][20];
+        char fdb_ports[64][24];
+        int fdb_n = 0;
+        while (fgets(line, sizeof(line), fp) && fdb_n < 64) {
+            if (strstr(line, "permanent") || strstr(line, "self")) continue;
+            char fmac[32], dev_kw[16], port[32];
+            if (sscanf(line, "%31s %15s %31s", fmac, dev_kw, port) == 3 &&
+                strcmp(dev_kw, "dev") == 0 && is_safe_mac_str(fmac) && is_safe_iface_name(port)) {
+                if (is_wireless_netdev(port)) continue;
+                str_tolower_copy(fdb_macs[fdb_n], sizeof(fdb_macs[fdb_n]), fmac);
+                snprintf(fdb_ports[fdb_n], sizeof(fdb_ports[fdb_n]), "%s", port);
+                if (strcmp(fdb_macs[fdb_n], st->detail_mac) == 0) {
+                    snprintf(target_port, sizeof(target_port), "%s", port);
+                }
+                fdb_n++;
+            }
+        }
+        pclose(fp);
+        if (target_port[0]) {
+            for (int i = 0; i < fdb_n; i++) {
+                if (strcmp(fdb_ports[i], target_port) == 0) port_mac_cnt++;
+            }
+            if (port_mac_cnt == 1) {
+                st->detail_mode = 2;
+                st->detail_if_cnt = 1;
+                snprintf(st->detail_ifaces[0], sizeof(st->detail_ifaces[0]), "%s", target_port);
+            }
+        }
+    }
+}
+
+static void poll_selected_client_1s(mf_state_t *st, const char *selected_mac) {
+    if (!selected_mac || !selected_mac[0]) {
+        st->detail_mac[0] = '\0';
+        st->detail_mode = 0;
+        st->detail_has_prev = false;
+        st->detail_live_valid = false;
+        return;
+    }
+    if (strcmp(st->detail_mac, selected_mac) != 0) {
+        detail_resolve_target(st, selected_mac);
+    }
+    if (st->detail_mode == 0 || st->detail_if_cnt <= 0) return;
+
+    uint64_t sum_rx = 0, sum_tx = 0;
+    bool ok = false;
+    if (st->detail_mode == 1) {
+        int got = 0;
+        for (int i = 0; i < st->detail_if_cnt; i++) {
+            uint64_t r = 0, t = 0;
+            if (detail_read_wifi_link_bytes(st->detail_ifaces[i], st->detail_sta_macs[i], &r, &t)) {
+                sum_rx += r;
+                sum_tx += t;
+                got++;
+            }
+        }
+        ok = (got == st->detail_if_cnt);
+        if (!ok) {
+            /* Client may have roamed between 5G/2.4G -> re-resolve once */
+            detail_resolve_target(st, selected_mac);
+            return;
+        }
+    } else if (st->detail_mode == 2) {
+        char prx[96], ptx[96];
+        /* Router port tx_bytes = client download (rx); port rx_bytes = client upload (tx) */
+        snprintf(prx, sizeof(prx), "/sys/class/net/%s/statistics/tx_bytes", st->detail_ifaces[0]);
+        snprintf(ptx, sizeof(ptx), "/sys/class/net/%s/statistics/rx_bytes", st->detail_ifaces[0]);
+        ok = read_u64_file(prx, &sum_rx) && read_u64_file(ptx, &sum_tx);
+    }
+    if (!ok) return;
+
+    double now = mono_now();
+    if (st->detail_has_prev) {
+        double dt = now - st->detail_prev_ts;
+        if (dt >= 0.25 && dt <= 10.0 && sum_rx >= st->detail_prev_rx && sum_tx >= st->detail_prev_tx) {
+            st->detail_rx_bps = (float)(sum_rx - st->detail_prev_rx) / (float)dt;
+            st->detail_tx_bps = (float)(sum_tx - st->detail_prev_tx) / (float)dt;
+            st->detail_live_valid = true;
+        }
+    }
+    st->detail_prev_rx = sum_rx;
+    st->detail_prev_tx = sum_tx;
+    st->detail_prev_ts = now;
+    st->detail_has_prev = true;
+}
+
 static void poll_slow_system(mf_state_t *st) {
     /* TCP Congestion Control */
     char *cc = read_file_buf("/proc/sys/net/ipv4/tcp_congestion_control", 64, NULL);
@@ -2380,10 +2611,12 @@ static void render_sub_client_detail(const mf_state_t *st, const char *selected_
     draw_hline(12, 160, 87, RGB(30, 35, 43), 255);
 
     /* 2. Side-by-side Live Download (left) & Upload (right) in Byte/s (MB/s, KB/s, B/s) */
+    float live_rx = (st->detail_live_valid && strcmp(st->detail_mac, c->mac) == 0) ? st->detail_rx_bps : c->rx_bps;
+    float live_tx = (st->detail_live_valid && strcmp(st->detail_mac, c->mac) == 0) ? st->detail_tx_bps : c->tx_bps;
     char rx_num[16], tx_num[16];
     const char *rx_unit = "MB/s", *tx_unit = "MB/s";
-    format_rate_bytes(c->rx_bps, rx_num, sizeof(rx_num), &rx_unit);
-    format_rate_bytes(c->tx_bps, tx_num, sizeof(tx_num), &tx_unit);
+    format_rate_bytes(live_rx, rx_num, sizeof(rx_num), &rx_unit);
+    format_rate_bytes(live_tx, tx_num, sizeof(tx_num), &tx_unit);
 
     rgb_t col_rx = RGB(243, 156, 75);
     rgb_t col_tx = RGB(60, 202, 224);
@@ -2827,6 +3060,7 @@ int main(int argc, char **argv) {
 #ifndef __linux__
     (void)brightness; (void)sleep_sec; (void)page; (void)rotate_deg; (void)flip_touch;
     (void)on_signal; (void)bl_set; (void)flush_to_fb; (void)g_fb_fd; (void)g_bl_max;
+    (void)poll_selected_client_1s;
     fprintf(stderr, "Live framebuffer mode requires Linux. Use -D <dir> on macOS for preview.\n");
     return 1;
 #else
@@ -2934,6 +3168,11 @@ int main(int argc, char **argv) {
         if (screen_on && (need_redraw || (now - last_draw) >= 1.0)) {
             if ((now - last_draw) >= 0.95) {
                 poll_all(&st, false);
+                poll_selected_client_1s(&st, subpage == SUB_CLIENT_DETAIL ? selected_mac : NULL);
+            } else if (subpage == SUB_CLIENT_DETAIL && strcmp(st.detail_mac, selected_mac) != 0) {
+                poll_selected_client_1s(&st, selected_mac);
+            } else if (subpage != SUB_CLIENT_DETAIL && st.detail_mac[0]) {
+                poll_selected_client_1s(&st, NULL);
             }
             int max_cp = st.client_count > 0 ? (st.client_count - 1) / 4 : 0;
             if (client_page > max_cp) client_page = max_cp;
