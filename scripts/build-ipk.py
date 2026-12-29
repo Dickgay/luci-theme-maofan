@@ -77,8 +77,9 @@ def resolve_screen_binary():
 	src_dir = ROOT / 'packages' / 'maofan-screen' / 'src'
 	src_c = src_dir / 'maofan-screen.c'
 	assets_h = src_dir / 'assets.h'
+	qr_h = src_dir / 'qr_mini.h'
 	latest_src = max(
-		(p.stat().st_mtime for p in (src_c, assets_h) if p.is_file()),
+		(p.stat().st_mtime for p in (src_c, assets_h, qr_h) if p.is_file()),
 		default=0,
 	)
 	zig = shutil.which('zig') or ('/opt/homebrew/bin/zig' if Path('/opt/homebrew/bin/zig').is_file() else None)

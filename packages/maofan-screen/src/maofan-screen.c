@@ -31,11 +31,13 @@
 #endif
 
 #include "assets.h"
+#include "qr_mini.h"
 
 #define SCR_W 172
 #define SCR_H 320
 #define HIST_LEN 24
 #define NUM_PAGES 4
+#define MAX_CLIENTS 32
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -441,9 +443,90 @@ static void draw_text_center(const mf_font_t *f, int center_x, int baseline_y, c
     draw_text(f, center_x - w / 2, baseline_y, s, c);
 }
 
+static bool text_all_glyphs_present(const mf_font_t *f, const char *s) {
+    if (!s || !*s) return false;
+    bool has_nonspace = false;
+    while (*s) {
+        uint32_t cp = utf8_next(&s);
+        if (cp > 0x20) has_nonspace = true;
+        if (!find_glyph(f, cp)) return false;
+    }
+    return has_nonspace;
+}
+
+static void draw_text_ellipsis(const mf_font_t *f, int x, int baseline_y, int max_w, const char *s, rgb_t c) {
+    if (!s || !*s) return;
+    if (measure_text(f, s) <= max_w) {
+        draw_text(f, x, baseline_y, s, c);
+        return;
+    }
+    int dots_w = measure_text(f, "...");
+    int limit = max_w - dots_w;
+    if (limit < 0) limit = 0;
+    char out[96];
+    size_t pos = 0;
+    int w = 0;
+    const char *p = s;
+    while (*p) {
+        const char *prev = p;
+        uint32_t cp = utf8_next(&p);
+        const mf_glyph_t *g = find_glyph(f, cp);
+        int adv = g ? g->adv : f->size / 2;
+        if (w + adv > limit) break;
+        size_t clen = (size_t)(p - prev);
+        if (pos + clen + 4 >= sizeof(out)) break;
+        memcpy(out + pos, prev, clen);
+        pos += clen;
+        w += adv;
+    }
+    memcpy(out + pos, "...", 4);
+    draw_text(f, x, baseline_y, out, c);
+}
+
+static void draw_text_center_ellipsis(const mf_font_t *f, int center_x, int baseline_y, int max_w, const char *s, rgb_t c) {
+    if (!s || !*s) return;
+    int w = measure_text(f, s);
+    if (w <= max_w) {
+        draw_text(f, center_x - w / 2, baseline_y, s, c);
+        return;
+    }
+    draw_text_ellipsis(f, center_x - max_w / 2, baseline_y, max_w, s, c);
+}
+
 /* =========================================================================
  * System & MaoFan Data Collector
  * ========================================================================= */
+
+typedef enum {
+    SUB_NONE = 0,
+    SUB_CLIENT_LIST = 1,
+    SUB_CLIENT_DETAIL = 2,
+    SUB_WIFI_QR = 3
+} mf_subpage_t;
+
+typedef struct {
+    char mac[20];
+    char ip[20];
+    char name[40];
+    char access[12]; /* "5G", "2.4G", "6G", "有线", "" */
+    float rx_bps;
+    float tx_bps;
+    uint64_t today_rx;
+    uint64_t today_tx;
+    uint64_t today_bytes;
+    uint64_t hourly_rx[24];
+    uint64_t hourly_tx[24];
+} mf_client_t;
+
+typedef struct {
+    bool valid;
+    char band[8];
+    char ssid[68];
+    char pass[68];
+    bool open_net;
+    qr_code_t qr;
+    bool qr_ok;
+} mf_wifi_qr_t;
 
 typedef struct {
     /* Traffic */
@@ -483,6 +566,13 @@ typedef struct {
     int cpu_temp;          /* -1 if unavailable */
     int wifi_temp;         /* -1 if unavailable */
     int online_clients;
+
+    /* Online LAN Clients (for Page 0 drilldown) */
+    mf_client_t clients[MAX_CLIENTS];
+    int client_count;
+
+    /* Main Wi-Fi QR Codes ([0]=5G, [1]=2.4G) */
+    mf_wifi_qr_t wifi_qr[2];
 
     /* CPU /proc/stat delta */
     uint64_t prev_cpu_total, prev_cpu_idle;
@@ -1098,6 +1188,498 @@ static int parse_mwctl_temp(const char *iface) {
     return temp;
 }
 
+static void str_tolower_copy(char *dst, size_t dsz, const char *src) {
+    size_t i = 0;
+    while (src && src[i] && i + 1 < dsz) {
+        dst[i] = (char)tolower((unsigned char)src[i]);
+        i++;
+    }
+    dst[i] = '\0';
+}
+
+static bool parse_uci_option_line(const char *line, char *key_out, size_t ksz, char *val_out, size_t vsz) {
+    const char *s = line;
+    while (*s == ' ' || *s == '\t') s++;
+    if (strncmp(s, "option ", 7) != 0) return false;
+    s += 7;
+    while (*s == ' ' || *s == '\t') s++;
+    size_t ki = 0;
+    while (*s && !isspace((unsigned char)*s) && ki + 1 < ksz) key_out[ki++] = *s++;
+    key_out[ki] = '\0';
+    if (!ki) return false;
+    while (*s == ' ' || *s == '\t') s++;
+    if (!*s || *s == '\r' || *s == '\n') { val_out[0] = '\0'; return true; }
+    char quote = 0;
+    if (*s == '\'' || *s == '"') { quote = *s++; }
+    size_t vi = 0;
+    while (*s && *s != '\r' && *s != '\n' && vi + 1 < vsz) {
+        if (quote) {
+            if (*s == quote) break;
+            if (quote == '"' && *s == '\\' && s[1]) s++;
+        }
+        val_out[vi++] = *s++;
+    }
+    if (!quote) {
+        while (vi > 0 && isspace((unsigned char)val_out[vi - 1])) vi--;
+    }
+    val_out[vi] = '\0';
+    return true;
+}
+
+static void qr_escape_wifi(const char *src, char *dst, size_t dsz) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] && j + 2 < dsz; i++) {
+        char c = src[i];
+        if (c == '\\' || c == ';' || c == ',' || c == ':' || c == '"') {
+            dst[j++] = '\\';
+        }
+        dst[j++] = c;
+    }
+    dst[j] = '\0';
+}
+
+static void update_wifi_qr_slot(mf_wifi_qr_t *slot, const char *band,
+                                const char *ssid, const char *pass, bool open_net) {
+    if (slot->valid && slot->qr_ok &&
+        strcmp(slot->ssid, ssid) == 0 &&
+        strcmp(slot->pass, pass) == 0 &&
+        slot->open_net == open_net) {
+        return; /* unchanged -> skip QR recompute */
+    }
+    snprintf(slot->band, sizeof(slot->band), "%s", band);
+    snprintf(slot->ssid, sizeof(slot->ssid), "%s", ssid);
+    snprintf(slot->pass, sizeof(slot->pass), "%s", pass);
+    slot->open_net = open_net;
+    slot->valid = true;
+
+    char esc_s[140], esc_p[140], payload[320];
+    qr_escape_wifi(ssid, esc_s, sizeof(esc_s));
+    if (open_net || !pass[0]) {
+        snprintf(payload, sizeof(payload), "WIFI:T:nopass;S:%s;;", esc_s);
+    } else {
+        qr_escape_wifi(pass, esc_p, sizeof(esc_p));
+        snprintf(payload, sizeof(payload), "WIFI:T:WPA;S:%s;P:%s;;", esc_s, esc_p);
+    }
+    slot->qr_ok = qr_encode_text(payload, &slot->qr);
+}
+
+typedef struct {
+    char name[32];
+    int band; /* 0=unknown, 2=2.4G, 5=5G */
+    bool disabled;
+} uci_wdev_t;
+
+static void flush_wifi_iface(mf_state_t *st, const uci_wdev_t *devs, int dev_cnt,
+                             bool in_iface, const char *sec, const char *device,
+                             const char *mode, const char *network, const char *ifname,
+                             const char *ssid, const char *key, const char *enc,
+                             bool disabled, bool guest, bool hidden,
+                             bool *got5, bool *got2) {
+    if (!in_iface || !ssid[0] || disabled || guest || hidden) return;
+    if (mode[0] && strcmp(mode, "ap") != 0) return;
+    if (network[0] && strcmp(network, "lan") != 0) return;
+    if (strncmp(sec, "guest", 5) == 0 || strncmp(sec, "iot", 3) == 0 ||
+        strncmp(sec, "bbss", 4) == 0 || strncmp(sec, "bsta", 4) == 0 ||
+        strncmp(sec, "wlanmld", 7) == 0 || strncmp(ssid, "bh-", 3) == 0) {
+        return;
+    }
+
+    int band = 0;
+    for (int i = 0; i < dev_cnt; i++) {
+        if (strcmp(devs[i].name, device) == 0) {
+            if (devs[i].disabled) return;
+            band = devs[i].band;
+            break;
+        }
+    }
+    if (band == 0) {
+        if (strncmp(ifname, "rai", 3) == 0 || strstr(sec, "5g") || strstr(sec, "5G") || strstr(ssid, "5G")) band = 5;
+        else if (strncmp(ifname, "ra0", 3) == 0 || strstr(sec, "2g") || strstr(sec, "2G")) band = 2;
+        else band = *got5 ? 2 : 5;
+    }
+
+    bool open_net = (!enc[0] || strcmp(enc, "none") == 0 || strcmp(enc, "owe") == 0 || !key[0]);
+    if (band == 5 && !*got5) {
+        update_wifi_qr_slot(&st->wifi_qr[0], "5G", ssid, key, open_net);
+        *got5 = true;
+    } else if (band == 2 && !*got2) {
+        update_wifi_qr_slot(&st->wifi_qr[1], "2.4G", ssid, key, open_net);
+        *got2 = true;
+    }
+}
+
+static void poll_wifi_qr_config(mf_state_t *st) {
+    FILE *fp = fopen("/etc/config/wireless", "r");
+    if (!fp) return;
+
+    uci_wdev_t devs[8];
+    int dev_cnt = 0;
+    char line[320];
+
+    /* Pass 1: discover wifi-device bands and disabled state */
+    int cur_dev = -1;
+    while (fgets(line, sizeof(line), fp)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (strncmp(s, "config ", 7) == 0) {
+            cur_dev = -1;
+            char typ[32] = "", name[32] = "";
+            if (sscanf(s + 7, "%31s %31s", typ, name) >= 2 && strcmp(typ, "wifi-device") == 0 && dev_cnt < 8) {
+                char *q = name;
+                if (*q == '\'' || *q == '"') q++;
+                size_t l = strlen(q);
+                while (l > 0 && (q[l - 1] == '\'' || q[l - 1] == '"')) q[--l] = '\0';
+                cur_dev = dev_cnt++;
+                memset(&devs[cur_dev], 0, sizeof(devs[cur_dev]));
+                snprintf(devs[cur_dev].name, sizeof(devs[cur_dev].name), "%s", q);
+            }
+        } else if (cur_dev >= 0) {
+            char k[32], v[96];
+            if (parse_uci_option_line(s, k, sizeof(k), v, sizeof(v))) {
+                if (strcmp(k, "band") == 0) {
+                    if (v[0] == '5') devs[cur_dev].band = 5;
+                    else if (v[0] == '2') devs[cur_dev].band = 2;
+                } else if (strcmp(k, "channel") == 0 && devs[cur_dev].band == 0) {
+                    int ch = atoi(v);
+                    if (ch > 14) devs[cur_dev].band = 5;
+                    else if (ch >= 1) devs[cur_dev].band = 2;
+                } else if (strcmp(k, "disabled") == 0 && strcmp(v, "1") == 0) {
+                    devs[cur_dev].disabled = true;
+                }
+            }
+        }
+    }
+
+    /* Pass 2: pick primary enabled LAN APs for 5G ([0]) and 2.4G ([1]) */
+    rewind(fp);
+    bool in_iface = false;
+    char sec[32] = "", device[32] = "", mode[16] = "", network[24] = "", ifname[24] = "";
+    char ssid[68] = "", key[68] = "", enc[32] = "";
+    bool disabled = false, guest = false, hidden = false;
+    bool got5 = false, got2 = false;
+
+    while (fgets(line, sizeof(line), fp)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (strncmp(s, "config ", 7) == 0) {
+            flush_wifi_iface(st, devs, dev_cnt, in_iface, sec, device, mode, network, ifname,
+                             ssid, key, enc, disabled, guest, hidden, &got5, &got2);
+            in_iface = false;
+            sec[0] = device[0] = mode[0] = network[0] = ifname[0] = ssid[0] = key[0] = enc[0] = '\0';
+            disabled = guest = hidden = false;
+            char typ[32] = "", name[32] = "";
+            if (sscanf(s + 7, "%31s %31s", typ, name) >= 1 && strcmp(typ, "wifi-iface") == 0) {
+                in_iface = true;
+                char *q = name;
+                if (*q == '\'' || *q == '"') q++;
+                size_t l = strlen(q);
+                while (l > 0 && (q[l - 1] == '\'' || q[l - 1] == '"')) q[--l] = '\0';
+                snprintf(sec, sizeof(sec), "%s", q);
+            }
+        } else if (in_iface) {
+            char k[32], v[96];
+            if (parse_uci_option_line(s, k, sizeof(k), v, sizeof(v))) {
+                if (strcmp(k, "device") == 0) snprintf(device, sizeof(device), "%s", v);
+                else if (strcmp(k, "mode") == 0) snprintf(mode, sizeof(mode), "%s", v);
+                else if (strcmp(k, "network") == 0) snprintf(network, sizeof(network), "%s", v);
+                else if (strcmp(k, "ifname") == 0) snprintf(ifname, sizeof(ifname), "%s", v);
+                else if (strcmp(k, "ssid") == 0) snprintf(ssid, sizeof(ssid), "%s", v);
+                else if (strcmp(k, "key") == 0 || strcmp(k, "sae_password") == 0) snprintf(key, sizeof(key), "%s", v);
+                else if (strcmp(k, "encryption") == 0) snprintf(enc, sizeof(enc), "%s", v);
+                else if (strcmp(k, "disabled") == 0) disabled = (strcmp(v, "1") == 0);
+                else if (strcmp(k, "guest") == 0) guest = (strcmp(v, "1") == 0);
+                else if (strcmp(k, "hidden") == 0) hidden = (strcmp(v, "1") == 0);
+            }
+        }
+    }
+    flush_wifi_iface(st, devs, dev_cnt, in_iface, sec, device, mode, network, ifname,
+                     ssid, key, enc, disabled, guest, hidden, &got5, &got2);
+    fclose(fp);
+
+    if (!got5) st->wifi_qr[0].valid = false;
+    if (!got2) st->wifi_qr[1].valid = false;
+}
+
+static const char *json_find_obj_end(const char *open_brace) {
+    if (!open_brace || *open_brace != '{') return NULL;
+    int depth = 0;
+    bool in_str = false;
+    for (const char *p = open_brace; *p; p++) {
+        if (in_str) {
+            if (*p == '\\' && p[1]) { p++; continue; }
+            if (*p == '"') in_str = false;
+            continue;
+        }
+        if (*p == '"') in_str = true;
+        else if (*p == '{') depth++;
+        else if (*p == '}') {
+            if (--depth == 0) return p;
+        }
+    }
+    return NULL;
+}
+
+static const char *find_in_range(const char *start, const char *end, const char *needle) {
+    if (!start || !end || start >= end || !needle || !needle[0]) return NULL;
+    const char *p = strstr(start, needle);
+    if (!p || p >= end) return NULL;
+    return p;
+}
+
+static void clean_client_hostname(char *dst, size_t dsz, const char *src) {
+    snprintf(dst, dsz, "%s", src ? src : "");
+    size_t l = strlen(dst);
+    if (l > 4 && strcmp(dst + l - 4, ".lan") == 0) dst[l - 4] = '\0';
+}
+
+static int cmp_clients_desc(const void *a, const void *b) {
+    const mf_client_t *ca = (const mf_client_t *)a;
+    const mf_client_t *cb = (const mf_client_t *)b;
+    float ra = ca->rx_bps + ca->tx_bps;
+    float rb = cb->rx_bps + cb->tx_bps;
+    if (rb > ra + 1.0f) return 1;
+    if (ra > rb + 1.0f) return -1;
+    if (cb->today_bytes > ca->today_bytes) return 1;
+    if (ca->today_bytes > cb->today_bytes) return -1;
+    return strcmp(ca->ip, cb->ip);
+}
+
+static void poll_online_clients(mf_state_t *st) {
+    mf_client_t list[MAX_CLIENTS];
+    int cnt = 0;
+
+    /* 1. Active LAN clients from /proc/net/arp (flags 0x2 on br-lan) */
+    FILE *fp = fopen("/proc/net/arp", "r");
+    if (!fp) return;
+    char line[256];
+    if (fgets(line, sizeof(line), fp)) {
+        while (fgets(line, sizeof(line), fp) && cnt < MAX_CLIENTS) {
+            char ip[64], hw[16], flags[16], mac[32], mask[16], dev[32];
+            if (sscanf(line, "%63s %15s %15s %31s %15s %31s",
+                       ip, hw, flags, mac, mask, dev) == 6) {
+                if (strncmp(dev, "br-lan", 6) == 0 && strcmp(flags, "0x2") == 0) {
+                    char lmac[20];
+                    str_tolower_copy(lmac, sizeof(lmac), mac);
+                    if (strcmp(lmac, "00:00:00:00:00:00") == 0) continue;
+                    bool dup = false;
+                    for (int j = 0; j < cnt; j++) {
+                        if (strcmp(list[j].mac, lmac) == 0) { dup = true; break; }
+                    }
+                    if (!dup) {
+                        memset(&list[cnt], 0, sizeof(list[cnt]));
+                        snprintf(list[cnt].mac, sizeof(list[cnt].mac), "%s", lmac);
+                        snprintf(list[cnt].ip, sizeof(list[cnt].ip), "%s", ip);
+                        snprintf(list[cnt].name, sizeof(list[cnt].name), "%s", ip);
+                        cnt++;
+                    }
+                }
+            }
+        }
+    }
+    fclose(fp);
+    st->online_clients = cnt;
+
+    if (cnt == 0) {
+        st->client_count = 0;
+        return;
+    }
+
+    /* 2. Friendly names from /tmp/dhcp.leases */
+    fp = fopen("/tmp/dhcp.leases", "r");
+    if (fp) {
+        while (fgets(line, sizeof(line), fp)) {
+            char ts[32], mac[32], ip[32], host[64];
+            if (sscanf(line, "%31s %31s %31s %63s", ts, mac, ip, host) == 4 && strcmp(host, "*") != 0) {
+                char lmac[20], clean[40];
+                str_tolower_copy(lmac, sizeof(lmac), mac);
+                clean_client_hostname(clean, sizeof(clean), host);
+                if (text_all_glyphs_present(&font_13, clean)) {
+                    for (int i = 0; i < cnt; i++) {
+                        if (strcmp(list[i].mac, lmac) == 0) {
+                            snprintf(list[i].name, sizeof(list[i].name), "%s", clean);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        fclose(fp);
+    }
+
+    /* 3. Per-client today bytes, access badge, 24h hourly buckets & known_clients from /tmp/maofan-daily.json */
+    char *dbuf = read_file_buf("/tmp/maofan-daily.json", 524288, NULL);
+    if (dbuf) {
+        char today[16] = "";
+        json_get_str(dbuf, "today", today, sizeof(today));
+        const char *day_obj = NULL, *day_end = NULL;
+        if (today[0]) {
+            const char *ds = strstr(dbuf, "\"days\"");
+            const char *ds_ob = ds ? strchr(ds, '{') : NULL;
+            const char *ds_end = ds_ob ? json_find_obj_end(ds_ob) : NULL;
+            char dkey[24];
+            snprintf(dkey, sizeof(dkey), "\"%s\"", today);
+            const char *dk = find_in_range(ds_ob, ds_end, dkey);
+            day_obj = dk ? strchr(dk, '{') : NULL;
+            day_end = day_obj ? json_find_obj_end(day_obj) : NULL;
+        }
+        const char *kc_s = strstr(dbuf, "\"known_clients\"");
+        const char *kc_obj = kc_s ? strchr(kc_s, '{') : NULL;
+        const char *kc_end = kc_obj ? json_find_obj_end(kc_obj) : NULL;
+
+        const char *dh_obj = NULL, *dh_end = NULL;
+        char dh_day[16] = "";
+        if (today[0] && json_get_str(dbuf, "device_hourly_day", dh_day, sizeof(dh_day)) &&
+            strcmp(dh_day, today) == 0) {
+            const char *dhs = strstr(dbuf, "\"device_hourly\"");
+            dh_obj = dhs ? strchr(dhs, '{') : NULL;
+            dh_end = dh_obj ? json_find_obj_end(dh_obj) : NULL;
+        }
+
+        for (int i = 0; i < cnt; i++) {
+            char mkey[24];
+            snprintf(mkey, sizeof(mkey), "\"%s\"", list[i].mac);
+            if (day_obj && day_end) {
+                const char *mp = find_in_range(day_obj, day_end, mkey);
+                const char *lb = mp ? strchr(mp, '[') : NULL;
+                if (lb && lb < day_end && (size_t)(lb - mp) < 32) {
+                    char *end = NULL;
+                    double rx = strtod(lb + 1, &end);
+                    if (end && end < day_end) {
+                        while (*end == ',' || *end == ' ') end++;
+                        double tx = strtod(end, NULL);
+                        if (rx >= 0 && tx >= 0) {
+                            list[i].today_rx = (uint64_t)rx;
+                            list[i].today_tx = (uint64_t)tx;
+                            list[i].today_bytes = (uint64_t)(rx + tx);
+                        }
+                    }
+                }
+            }
+            if (kc_obj && kc_end) {
+                const char *mp = find_in_range(kc_obj, kc_end, mkey);
+                const char *ob = mp ? strchr(mp, '{') : NULL;
+                const char *cb = (ob && ob < kc_end) ? json_find_obj_end(ob) : NULL;
+                if (ob && cb && cb <= kc_end && (size_t)(cb - ob) < 512) {
+                    char tmp[512];
+                    size_t nlen = (size_t)(cb - ob + 1);
+                    memcpy(tmp, ob, nlen);
+                    tmp[nlen] = '\0';
+                    if (strcmp(list[i].name, list[i].ip) == 0) {
+                        char kn[48] = "";
+                        if (json_get_str(tmp, "name", kn, sizeof(kn))) {
+                            char clean[40];
+                            clean_client_hostname(clean, sizeof(clean), kn);
+                            if (text_all_glyphs_present(&font_13, clean)) {
+                                snprintf(list[i].name, sizeof(list[i].name), "%s", clean);
+                            }
+                        }
+                    }
+                    char acc[32] = "";
+                    if (json_get_str(tmp, "access", acc, sizeof(acc))) {
+                        if (strstr(acc, "6 GHz")) strcpy(list[i].access, "6G");
+                        else if (strstr(acc, "5 GHz")) strcpy(list[i].access, "5G");
+                        else if (strstr(acc, "2.4 GHz")) strcpy(list[i].access, "2.4G");
+                        else if (strstr(acc, "有线")) strcpy(list[i].access, "有线");
+                    }
+                }
+            }
+            if (dh_obj && dh_end) {
+                const char *mp = find_in_range(dh_obj, dh_end, mkey);
+                const char *lb = mp ? strchr(mp, '[') : NULL;
+                if (lb && lb < dh_end && (size_t)(lb - mp) < 32) {
+                    const char *p = lb + 1;
+                    for (int h = 0; h < 24 && p < dh_end && *p; h++) {
+                        while (p < dh_end && *p && *p != '[' && *p != ']') p++;
+                        if (p >= dh_end || *p != '[') break;
+                        char *end = NULL;
+                        double rx = strtod(p + 1, &end);
+                        if (!end || end >= dh_end) break;
+                        while (*end == ',' || *end == ' ') end++;
+                        double tx = strtod(end, &end);
+                        if (rx >= 0) list[i].hourly_rx[h] = (uint64_t)rx;
+                        if (tx >= 0) list[i].hourly_tx[h] = (uint64_t)tx;
+                        p = end ? end : p + 1;
+                        while (p < dh_end && *p && *p != ']') p++;
+                        if (p < dh_end && *p == ']') p++;
+                    }
+                }
+            }
+        }
+        free(dbuf);
+    }
+
+    /* 4. Custom printable device names from /etc/config/maofan (highest priority) */
+    fp = fopen("/etc/config/maofan", "r");
+    if (fp) {
+        bool in_dev = false;
+        char dmac[24] = "", dname[48] = "";
+        while (fgets(line, sizeof(line), fp)) {
+            char *s = line;
+            while (*s == ' ' || *s == '\t') s++;
+            if (strncmp(s, "config ", 7) == 0) {
+                if (in_dev && dmac[0] && dname[0] && text_all_glyphs_present(&font_13, dname)) {
+                    for (int i = 0; i < cnt; i++) {
+                        if (strcmp(list[i].mac, dmac) == 0) {
+                            snprintf(list[i].name, sizeof(list[i].name), "%s", dname);
+                            break;
+                        }
+                    }
+                }
+                in_dev = false;
+                dmac[0] = dname[0] = '\0';
+                char typ[24] = "";
+                if (sscanf(s + 7, "%23s", typ) == 1 && strcmp(typ, "device") == 0) in_dev = true;
+            } else if (in_dev) {
+                char k[24], v[64];
+                if (parse_uci_option_line(s, k, sizeof(k), v, sizeof(v))) {
+                    if (strcmp(k, "mac") == 0) str_tolower_copy(dmac, sizeof(dmac), v);
+                    else if (strcmp(k, "name") == 0) snprintf(dname, sizeof(dname), "%s", v);
+                }
+            }
+        }
+        if (in_dev && dmac[0] && dname[0] && text_all_glyphs_present(&font_13, dname)) {
+            for (int i = 0; i < cnt; i++) {
+                if (strcmp(list[i].mac, dmac) == 0) {
+                    snprintf(list[i].name, sizeof(list[i].name), "%s", dname);
+                    break;
+                }
+            }
+        }
+        fclose(fp);
+    }
+
+    /* 5. Live per-client rx/tx rates from /tmp/maofan-history.json ("devices" object) */
+    char *hbuf = read_file_buf("/tmp/maofan-history.json", 196608, NULL);
+    if (hbuf) {
+        const char *devs_s = strstr(hbuf, "\"devices\"");
+        const char *devs_obj = devs_s ? strchr(devs_s, '{') : NULL;
+        const char *devs_end = devs_obj ? json_find_obj_end(devs_obj) : NULL;
+        if (devs_obj && devs_end) {
+            for (int i = 0; i < cnt; i++) {
+                char mkey[24];
+                snprintf(mkey, sizeof(mkey), "\"%s\"", list[i].mac);
+                const char *mp = find_in_range(devs_obj, devs_end, mkey);
+                const char *ob = mp ? strchr(mp, '{') : NULL;
+                if (ob && ob < devs_end && (size_t)(ob - mp) < 32) {
+                    char head[96];
+                    size_t hlen = 0;
+                    while (ob + hlen < devs_end && ob[hlen] && ob[hlen] != '}' && hlen + 1 < sizeof(head)) hlen++;
+                    memcpy(head, ob, hlen);
+                    head[hlen] = '\0';
+                    double rx = 0, tx = 0;
+                    if (json_get_double(head, "rx", &rx) && rx >= 0) list[i].rx_bps = (float)rx;
+                    if (json_get_double(head, "tx", &tx) && tx >= 0) list[i].tx_bps = (float)tx;
+                }
+            }
+        }
+        free(hbuf);
+    }
+
+    qsort(list, (size_t)cnt, sizeof(list[0]), cmp_clients_desc);
+    memcpy(st->clients, list, sizeof(list[0]) * (size_t)cnt);
+    st->client_count = cnt;
+}
+
 static void poll_slow_system(mf_state_t *st) {
     /* TCP Congestion Control */
     char *cc = read_file_buf("/proc/sys/net/ipv4/tcp_congestion_control", 64, NULL);
@@ -1129,25 +1711,8 @@ static void poll_slow_system(mf_state_t *st) {
         st->fullcone = 0;
     }
 
-    /* Online LAN clients via /proc/net/arp (flags 0x2 on br-lan) */
-    FILE *fp = fopen("/proc/net/arp", "r");
-    if (fp) {
-        char line[256];
-        int cnt = 0;
-        if (fgets(line, sizeof(line), fp)) { /* skip header */
-            while (fgets(line, sizeof(line), fp)) {
-                char ip[64], hw[16], flags[16], mac[32], mask[16], dev[32];
-                if (sscanf(line, "%63s %15s %15s %31s %15s %31s",
-                           ip, hw, flags, mac, mask, dev) == 6) {
-                    if (strncmp(dev, "br-lan", 6) == 0 && strcmp(flags, "0x2") == 0) {
-                        cnt++;
-                    }
-                }
-            }
-        }
-        fclose(fp);
-        st->online_clients = cnt;
-    }
+    /* Main Wi-Fi SSID/password QR cache */
+    poll_wifi_qr_config(st);
 
     /* Wi-Fi Temperature: prefer fresh /tmp/maofan-wifi-temp.json (<25s), else direct mwctl */
     bool got_wifi = false;
@@ -1182,6 +1747,7 @@ static void poll_all(mf_state_t *st, bool force_slow) {
     poll_history_json(st);
     poll_wan_rates_1s(st);
     poll_daily_json(st);
+    poll_online_clients(st);
     poll_nat_json(st);
     poll_cpu_mem_flash_temp(st);
     time_t now = time(NULL);
@@ -1289,13 +1855,15 @@ static void render_page_traffic(const mf_state_t *st, const struct tm *tm_now) {
     draw_dual_waveform(12, 186, 148, 82, st->rx_hist, st->tx_hist, HIST_LEN,
                        RGB(243, 156, 75), RGB(60, 202, 224));
 
-    /* Footer: Today Total + Online Clients */
+    /* Footer: Today Total + Online Clients (tappable -> client list) */
     char today_s[24], cli_s[24], bstr[16];
     format_bytes_short(st->today_bytes, bstr, sizeof(bstr));
     snprintf(today_s, sizeof(today_s), "今日 %s", bstr);
     snprintf(cli_s, sizeof(cli_s), "%d 台在线", st->online_clients);
     draw_text(&font_13, 12, 291, today_s, RGB(168, 178, 194));
-    draw_text_right(&font_13, 160, 291, cli_s, RGB(168, 178, 194));
+    int chev_w = measure_text(&font_13, "›");
+    draw_text_right(&font_13, 160, 291, "›", RGB(88, 213, 232));
+    draw_text_right(&font_13, 160 - chev_w - 3, 291, cli_s, RGB(168, 178, 194));
 
     draw_page_dots(0);
 }
@@ -1497,9 +2065,10 @@ static void render_page_desk(const mf_state_t *st, const struct tm *tm_now,
                              int brightness_pct, bool flash_brightness) {
     fb_clear(RGB(0, 0, 0));
 
-    /* Top-left crisp near-white MaoFan Cat Logo + soft-silver 云帆 V7 */
+    /* Top-left crisp near-white MaoFan Cat Logo + soft-silver 云帆 V7 + top-right Wi-Fi QR hint */
     draw_icon(&icon_cat_hdr, 12, 10, RGB(238, 241, 245), 255);
     draw_text(&font_14, 34, 24, "云帆 V7", RGB(163, 174, 191));
+    draw_icon(&icon_qr, 144, 11, RGB(163, 174, 191), 255);
     draw_hline(12, 160, 34, RGB(30, 35, 43), 255);
 
     /* Center Massive 68px Stacked Clock (no orange dot) */
@@ -1551,6 +2120,394 @@ static void render_page_desk(const mf_state_t *st, const struct tm *tm_now,
     draw_page_dots(3);
 }
 
+/* =========================================================================
+ * Sub-Page Renderers (Client List, Single Client Detail, Wi-Fi QR)
+ * ========================================================================= */
+
+static void format_rate_compact(float bytes_per_sec, char *out, size_t sz) {
+    float bits = bytes_per_sec > 0.0f ? bytes_per_sec * 8.0f : 0.0f;
+    if (bits >= 1000.0f * 1000.0f * 1000.0f) {
+        snprintf(out, sz, "%.1fG", bits / (1000.0f * 1000.0f * 1000.0f));
+    } else if (bits >= 1000.0f * 1000.0f) {
+        float v = bits / (1000.0f * 1000.0f);
+        snprintf(out, sz, v >= 100.0f ? "%.0fM" : "%.1fM", v);
+    } else if (bits >= 1000.0f) {
+        float v = bits / 1000.0f;
+        snprintf(out, sz, v >= 10.0f ? "%.0fK" : "%.1fK", v);
+    } else if (bits >= 1.0f) {
+        snprintf(out, sz, "%.0fb", bits);
+    } else {
+        snprintf(out, sz, "0");
+    }
+}
+
+static void draw_sub_header(const char *title, const char *right_text) {
+    draw_text(&font_14, 12, 24, "‹", RGB(88, 213, 232));
+    draw_text(&font_14, 24, 24, title, RGB(163, 174, 191));
+    if (right_text && right_text[0]) {
+        draw_text_right(&font_13, 160, 24, right_text, RGB(126, 136, 153));
+    }
+    draw_hline(12, 160, 34, RGB(30, 35, 43), 255);
+}
+
+static void render_sub_client_list(const mf_state_t *st, int client_page) {
+    fb_clear(RGB(0, 0, 0));
+
+    int total = st->client_count;
+    int total_pages = total > 0 ? (total + 3) / 4 : 1;
+    if (client_page < 0) client_page = 0;
+    if (client_page >= total_pages) client_page = total_pages - 1;
+
+    char badge[16];
+    if (total_pages > 1) {
+        snprintf(badge, sizeof(badge), "%d/%d", client_page + 1, total_pages);
+    } else {
+        snprintf(badge, sizeof(badge), "%d台", total);
+    }
+    draw_sub_header("在线设备", badge);
+
+    if (total == 0) {
+        draw_text_center(&font_14, 86, 162, "暂无在线设备", RGB(139, 149, 165));
+        draw_text_center(&font_13, 86, 302, "轻点顶栏返回", RGB(90, 102, 120));
+        return;
+    }
+
+    int start = client_page * 4;
+    for (int r = 0; r < 4; r++) {
+        int idx = start + r;
+        if (idx >= total) break;
+        const mf_client_t *c = &st->clients[idx];
+        int y0 = 38 + r * 56;
+
+        /* Line 1: Device name + subtle right chevron */
+        draw_text_ellipsis(&font_14, 12, y0 + 21, 134, c->name, RGB(238, 241, 245));
+        draw_text_right(&font_13, 160, y0 + 21, "›", RGB(90, 102, 120));
+
+        /* Line 2: Compact live Download (orange) & Upload (cyan) in aligned columns */
+        char rxs[16], txs[16];
+        format_rate_compact(c->rx_bps, rxs, sizeof(rxs));
+        format_rate_compact(c->tx_bps, txs, sizeof(txs));
+        rgb_t rx_c = c->rx_bps >= 125.0f ? RGB(243, 156, 75) : RGB(100, 112, 130);
+        rgb_t tx_c = c->tx_bps >= 125.0f ? RGB(60, 202, 224) : RGB(100, 112, 130);
+
+        draw_text(&font_13, 12, y0 + 42, "↓", rx_c);
+        draw_text(&font_13, 25, y0 + 42, rxs, rx_c);
+        draw_text(&font_13, 88, y0 + 42, "↑", tx_c);
+        draw_text(&font_13, 101, y0 + 42, txs, tx_c);
+
+        if (r < 3 && idx + 1 < total) {
+            draw_hline(12, 160, y0 + 55, RGB(22, 26, 33), 255);
+        }
+    }
+
+    /* Bottom Pager Bar */
+    draw_hline(12, 160, 268, RGB(27, 32, 40), 255);
+    if (total_pages > 1) {
+        draw_vline(86, 279, 297, RGB(38, 44, 55), 255);
+        rgb_t prev_c = (client_page > 0) ? RGB(197, 206, 219) : RGB(61, 68, 82);
+        rgb_t next_c = (client_page + 1 < total_pages) ? RGB(197, 206, 219) : RGB(61, 68, 82);
+        draw_text_center(&font_13, 46, 293, "‹ 上一页", prev_c);
+        draw_text_center(&font_13, 126, 293, "下一页 ›", next_c);
+    } else {
+        draw_text_center(&font_13, 86, 293, "轻点设备查看详情", RGB(126, 136, 153));
+    }
+}
+
+static void draw_hourly_24h_chart(int x, int y, int w, int h,
+                                  const uint64_t *rx_h, const uint64_t *tx_h,
+                                  int cur_hour, rgb_t rx_c, rgb_t tx_c) {
+    if (cur_hour < 0) cur_hour = 0;
+    if (cur_hour > 23) cur_hour = 23;
+
+    int y_top = y;
+    int y_bot = y + h;
+
+    /* Subtle horizontal guide lines + baseline */
+    draw_hline(x, x + w, y_top, RGB(20, 24, 32), 255);
+    draw_hline(x, x + w, y_top + h / 2, RGB(20, 24, 32), 255);
+    draw_hline(x, x + w, y_bot, RGB(34, 40, 52), 255);
+
+    /* Subtle 0/6/12/18/24 tick marks */
+    for (int t = 0; t <= 24; t += 6) {
+        int tx = x + (t * (w - 1)) / 24;
+        draw_vline(tx, y_bot, y_bot + 3, RGB(50, 58, 72), 255);
+    }
+
+    float rx_v[25], tx_v[25], px_a[25];
+    int n_pts = 0;
+    if (cur_hour == 0) {
+        n_pts = 2;
+        px_a[0] = (float)x;
+        px_a[1] = (float)x + (float)(w - 1) / 24.0f;
+        rx_v[0] = rx_v[1] = (float)rx_h[0];
+        tx_v[0] = tx_v[1] = (float)tx_h[0];
+    } else {
+        n_pts = cur_hour + 1;
+        for (int i = 0; i < n_pts; i++) {
+            px_a[i] = (float)x + ((float)i * (float)(w - 1)) / 24.0f;
+            rx_v[i] = (float)rx_h[i];
+            tx_v[i] = (float)tx_h[i];
+        }
+    }
+
+    float max_v = 1024.0f;
+    for (int i = 0; i < n_pts; i++) {
+        if (rx_v[i] > max_v) max_v = rx_v[i];
+        if (tx_v[i] > max_v) max_v = tx_v[i];
+    }
+    max_v *= 1.12f;
+
+    float rx_y[25], tx_y[25];
+    for (int i = 0; i < n_pts; i++) {
+        float fr = clampf(rx_v[i] / max_v, 0.0f, 1.0f);
+        float ft = clampf(tx_v[i] / max_v, 0.0f, 1.0f);
+        rx_y[i] = (float)(y_bot - 3) - fr * (float)(h - 7);
+        tx_y[i] = (float)(y_bot - 2) - ft * (float)(h - 7);
+    }
+
+    /* Soft translucent area fills under curves (1 pass per x column, zero seams) */
+    int x_end = (int)floorf(px_a[n_pts - 1]);
+    if (x_end >= x + w) x_end = x + w - 1;
+    for (int layer = 0; layer < 2; layer++) {
+        const float *ys = (layer == 0) ? rx_y : tx_y;
+        rgb_t col = (layer == 0) ? rx_c : tx_c;
+        float top_alpha = (layer == 0) ? 0.24f : 0.16f;
+        for (int px = x; px <= x_end; px++) {
+            float sy;
+            if (cur_hour == 0) {
+                sy = ys[0];
+            } else {
+                float hf = ((float)(px - x) * 24.0f) / (float)(w - 1);
+                int hi = (int)hf;
+                if (hi >= n_pts - 1) { hi = n_pts - 2; hf = (float)(n_pts - 1); }
+                float u = clampf(hf - (float)hi, 0.0f, 1.0f);
+                sy = ys[hi] + (ys[hi + 1] - ys[hi]) * u;
+            }
+            int y_start = (int)floorf(sy);
+            if (y_start < y_top) y_start = y_top;
+            for (int py = y_start; py < y_bot; py++) {
+                float depth = clampf(((float)py - sy) / ((float)y_bot - sy + 1.0f), 0.0f, 1.0f);
+                float alpha = top_alpha * (1.0f - depth * 0.92f);
+                if (py == y_start) alpha *= clampf(((float)py + 1.0f) - sy, 0.0f, 1.0f);
+                if (alpha > 0.008f) blend_px(px, py, col, (uint8_t)(alpha * 255.0f + 0.5f));
+            }
+        }
+    }
+
+    /* Crisp anti-aliased curves on top */
+    for (int i = 0; i < n_pts - 1; i++) {
+        draw_aa_segment(px_a[i], rx_y[i], px_a[i + 1], rx_y[i + 1], 1.0f, rx_c);
+        draw_aa_segment(px_a[i], tx_y[i], px_a[i + 1], tx_y[i + 1], 0.85f, tx_c);
+    }
+
+    /* Current-hour live endpoint dots */
+    draw_circle(px_a[n_pts - 1], tx_y[n_pts - 1], 1.8f, tx_c, 255);
+    draw_circle(px_a[n_pts - 1], rx_y[n_pts - 1], 2.2f, rx_c, 255);
+
+    /* X-axis 00..24 hour ticks */
+    rgb_t tick_c = RGB(110, 123, 144);
+    int ly = y_bot + 15;
+    draw_text(&font_11, x, ly, "00", tick_c);
+    draw_text_center(&font_11, x + w / 4, ly, "06", tick_c);
+    draw_text_center(&font_11, x + w / 2, ly, "12", tick_c);
+    draw_text_center(&font_11, x + (3 * w) / 4, ly, "18", tick_c);
+    draw_text_right(&font_11, x + w, ly, "24", tick_c);
+}
+
+static void render_sub_client_detail(const mf_state_t *st, const char *selected_mac,
+                                     const struct tm *tm_now) {
+    fb_clear(RGB(0, 0, 0));
+    draw_sub_header("设备详情", NULL);
+
+    const mf_client_t *c = NULL;
+    if (selected_mac && selected_mac[0]) {
+        for (int i = 0; i < st->client_count; i++) {
+            if (strcmp(st->clients[i].mac, selected_mac) == 0) {
+                c = &st->clients[i];
+                break;
+            }
+        }
+    }
+    if (!c) {
+        draw_text_center(&font_14, 86, 162, "设备离线", RGB(139, 149, 165));
+        draw_text_center(&font_13, 86, 302, "轻点顶栏返回", RGB(90, 102, 120));
+        return;
+    }
+
+    /* 1. Device Identity: Name + IP + Access Mode Pill (5G / 2.4G / 有线) */
+    draw_text_ellipsis(&font_14, 12, 55, 148, c->name, RGB(238, 241, 245));
+    draw_text(&font_13, 12, 76, c->ip, RGB(139, 149, 165));
+    if (c->access[0]) {
+        int aw = measure_text(&font_11, c->access);
+        int pw = aw + 12;
+        int ph = 17;
+        int px = 160 - pw;
+        int py = 62;
+        if (strcmp(c->access, "有线") == 0) {
+            draw_rrect_grad(px, py, pw, ph, 8.5f,
+                            RGB(20, 25, 34), RGB(20, 25, 34),
+                            true, RGB(80, 92, 112), 110);
+            draw_text_center(&font_11, px + pw / 2, py + 13, c->access, RGB(180, 190, 206));
+        } else {
+            draw_rrect_grad(px, py, pw, ph, 8.5f,
+                            RGB(8, 28, 31), RGB(8, 28, 31),
+                            true, RGB(88, 213, 232), 95);
+            draw_text_center(&font_11, px + pw / 2, py + 13, c->access, RGB(88, 213, 232));
+        }
+    }
+    draw_hline(12, 160, 87, RGB(30, 35, 43), 255);
+
+    /* 2. Side-by-side Live Download (left) & Upload (right) */
+    char rx_num[16], tx_num[16];
+    const char *rx_unit = "Mbps", *tx_unit = "Mbps";
+    format_rate_bits(c->rx_bps, rx_num, sizeof(rx_num), &rx_unit);
+    format_rate_bits(c->tx_bps, tx_num, sizeof(tx_num), &tx_unit);
+
+    rgb_t col_rx = RGB(243, 156, 75);
+    rgb_t col_tx = RGB(60, 202, 224);
+
+    draw_vline(86, 96, 141, RGB(30, 35, 43), 255);
+
+    /* Left column: Download */
+    draw_text(&font_11, 12, 106, "↓", col_rx);
+    draw_text(&font_11, 21, 106, "下载", RGB(139, 149, 165));
+    draw_text_right(&font_11, 80, 106, rx_unit, RGB(124, 134, 150));
+    const mf_font_t *rf = (measure_text(&font_24, rx_num) <= 68) ? &font_24 : &font_18;
+    draw_text(rf, 12, 138, rx_num, col_rx);
+
+    /* Right column: Upload */
+    draw_text(&font_11, 92, 106, "↑", col_tx);
+    draw_text(&font_11, 101, 106, "上传", RGB(139, 149, 165));
+    draw_text_right(&font_11, 160, 106, tx_unit, RGB(124, 134, 150));
+    const mf_font_t *tf = (measure_text(&font_24, tx_num) <= 68) ? &font_24 : &font_18;
+    draw_text(tf, 92, 138, tx_num, col_tx);
+
+    draw_hline(12, 160, 150, RGB(30, 35, 43), 255);
+
+    /* 3. Today 00-24h Dual Traffic Curve */
+    int cur_hour = tm_now ? tm_now->tm_hour : 12;
+    if (cur_hour < 0) cur_hour = 0;
+    if (cur_hour > 23) cur_hour = 23;
+
+    uint64_t peak_b = 0;
+    for (int h = 0; h <= cur_hour; h++) {
+        uint64_t s = c->hourly_rx[h] + c->hourly_tx[h];
+        if (s > peak_b) peak_b = s;
+    }
+
+    draw_text(&font_13, 12, 169, "今日 24h", RGB(139, 149, 165));
+    if (peak_b > 0) {
+        char pstr[24], bstr[16];
+        format_bytes_short(peak_b, bstr, sizeof(bstr));
+        snprintf(pstr, sizeof(pstr), "峰值 %s", bstr);
+        draw_text_right(&font_11, 160, 169, pstr, RGB(139, 149, 165));
+    } else {
+        draw_text_right(&font_11, 160, 169, "暂无流量", RGB(100, 112, 130));
+    }
+
+    draw_hourly_24h_chart(12, 180, 148, 70, c->hourly_rx, c->hourly_tx, cur_hour, col_rx, col_tx);
+
+    /* 4. Bottom Today Split Summary: 今日 ↓ 1.10G   ↑ 150M */
+    draw_hline(12, 160, 278, RGB(27, 32, 40), 255);
+    char rx_tot[16], tx_tot[16], rx_disp[24], tx_disp[24];
+    format_bytes_short(c->today_rx, rx_tot, sizeof(rx_tot));
+    format_bytes_short(c->today_tx, tx_tot, sizeof(tx_tot));
+    snprintf(rx_disp, sizeof(rx_disp), "↓%s", rx_tot);
+    snprintf(tx_disp, sizeof(tx_disp), "↑%s", tx_tot);
+
+    draw_text(&font_13, 12, 303, "今日", RGB(139, 149, 165));
+    draw_text(&font_13, 46, 303, rx_disp, col_rx);
+    draw_text_right(&font_13, 160, 303, tx_disp, col_tx);
+}
+
+static void render_sub_wifi_qr(const mf_state_t *st, int qr_band_idx) {
+    fb_clear(RGB(0, 0, 0));
+    draw_sub_header("Wi-Fi 扫码", NULL);
+
+    bool has5 = st->wifi_qr[0].valid && st->wifi_qr[0].qr_ok;
+    bool has2 = st->wifi_qr[1].valid && st->wifi_qr[1].qr_ok;
+    if (!has5 && !has2) {
+        draw_text_center(&font_14, 86, 162, "未配置主 Wi-Fi", RGB(139, 149, 165));
+        draw_text_center(&font_13, 86, 304, "轻点顶栏返回", RGB(90, 102, 120));
+        return;
+    }
+
+    bool smart_connect = has5 && has2 &&
+                         strcmp(st->wifi_qr[0].ssid, st->wifi_qr[1].ssid) == 0 &&
+                         strcmp(st->wifi_qr[0].pass, st->wifi_qr[1].pass) == 0;
+
+    int active_idx = (qr_band_idx == 1 && has2) ? 1 : (has5 ? 0 : 1);
+    const mf_wifi_qr_t *slot = &st->wifi_qr[active_idx];
+
+    /* Band Toggle Pills (y = 44..70) */
+    if (smart_connect) {
+        draw_rrect_grad(38, 44, 96, 26, 13.0f,
+                        RGB(8, 28, 31), RGB(8, 28, 31),
+                        true, RGB(88, 213, 232), 110);
+        draw_text_center(&font_14, 86, 62, "5G / 2.4G", RGB(88, 213, 232));
+    } else if (has5 && has2) {
+        const char *labels[2] = { "5G", "2.4G" };
+        const int xs[2] = { 12, 90 };
+        for (int b = 0; b < 2; b++) {
+            bool act = (b == active_idx);
+            if (act) {
+                draw_rrect_grad(xs[b], 44, 70, 26, 13.0f,
+                                RGB(8, 28, 31), RGB(8, 28, 31),
+                                true, RGB(88, 213, 232), 110);
+                draw_text_center(&font_14, xs[b] + 35, 62, labels[b], RGB(88, 213, 232));
+            } else {
+                draw_rrect_grad(xs[b], 44, 70, 26, 13.0f,
+                                RGB(18, 22, 28), RGB(18, 22, 28),
+                                true, RGB(43, 49, 61), 120);
+                draw_text_center(&font_14, xs[b] + 35, 62, labels[b], RGB(139, 149, 165));
+            }
+        }
+    } else {
+        draw_rrect_grad(48, 44, 76, 26, 13.0f,
+                        RGB(8, 28, 31), RGB(8, 28, 31),
+                        true, RGB(88, 213, 232), 110);
+        draw_text_center(&font_14, 86, 62, slot->band, RGB(88, 213, 232));
+    }
+
+    /* Crisp 148x148 Pure White QR Card (x=12..160, y=82..230) */
+    const int card_x = 12, card_y = 82, card_sz = 148;
+    draw_rrect(card_x, card_y, card_sz, card_sz, 10.0f, RGB(255, 255, 255), false, RGB(255, 255, 255));
+
+    int n = slot->qr.size;
+    if (n > 0) {
+        int scale = (card_sz - 16) / n; /* guarantees >= 8px quiet zone per side */
+        if (scale < 2) scale = 2;
+        int qr_px = n * scale;
+        int ox = card_x + (card_sz - qr_px) / 2;
+        int oy = card_y + (card_sz - qr_px) / 2;
+        rgb_t blk = RGB(0, 0, 0);
+        for (int my = 0; my < n; my++) {
+            for (int mx = 0; mx < n; mx++) {
+                if (slot->qr.mod[my * n + mx]) {
+                    int px0 = ox + mx * scale;
+                    int py0 = oy + my * scale;
+                    for (int dy = 0; dy < scale; dy++) {
+                        for (int dx = 0; dx < scale; dx++) {
+                            blend_px(px0 + dx, py0 + dy, blk, 255);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* SSID & Scan Hint (no plaintext password exposed) */
+    char ssid_disp[72];
+    if (text_all_glyphs_present(&font_13, slot->ssid)) {
+        snprintf(ssid_disp, sizeof(ssid_disp), "%s", slot->ssid);
+    } else {
+        snprintf(ssid_disp, sizeof(ssid_disp), "%s Wi-Fi", slot->band);
+    }
+    draw_text_center_ellipsis(&font_13, 86, 256, 158, ssid_disp, RGB(238, 241, 245));
+    draw_text_center(&font_13, 86, 278, "相机或微信扫码连接", RGB(139, 149, 165));
+    draw_text_center(&font_13, 86, 304, "轻点顶栏返回", RGB(90, 102, 120));
+}
+
 static void render_page(int page, const mf_state_t *st, const struct tm *tm_now,
                         int brightness_pct, bool flash_brightness) {
     switch (page) {
@@ -1558,6 +2515,26 @@ static void render_page(int page, const mf_state_t *st, const struct tm *tm_now,
         case 1: render_page_network(st); break;
         case 2: render_page_hardware(st); break;
         default: render_page_desk(st, tm_now, brightness_pct, flash_brightness); break;
+    }
+}
+
+static void render_view(int page, mf_subpage_t subpage, int client_page,
+                        const char *selected_mac, int qr_band_idx,
+                        const mf_state_t *st, const struct tm *tm_now,
+                        int brightness_pct, bool flash_brightness) {
+    switch (subpage) {
+        case SUB_CLIENT_LIST:
+            render_sub_client_list(st, client_page);
+            break;
+        case SUB_CLIENT_DETAIL:
+            render_sub_client_detail(st, selected_mac, tm_now);
+            break;
+        case SUB_WIFI_QR:
+            render_sub_wifi_qr(st, qr_band_idx);
+            break;
+        default:
+            render_page(page, st, tm_now, brightness_pct, flash_brightness);
+            break;
     }
 }
 
@@ -1615,6 +2592,47 @@ static void fill_demo_state(mf_state_t *st) {
     st->cpu_temp = 55;
     st->wifi_temp = 58;
     st->online_clients = 6;
+
+    /* Seed 6 realistic demo clients for sub-page previews */
+    static const struct {
+        const char *mac, *ip, *name, *access;
+        float rx_mbps, tx_mbps;
+        double today_rx_mb, today_tx_mb;
+    } dcli[6] = {
+        { "aa:bb:cc:11:22:01", "192.168.8.101", "MacBook-Air-M3",  "5G",   28.4f,  4.2f, 1126.0, 154.0 },
+        { "aa:bb:cc:11:22:02", "192.168.8.102", "iPhone-16-Pro",   "5G",   12.6f,  1.8f,  540.0, 102.5 },
+        { "aa:bb:cc:11:22:03", "192.168.8.105", "Xiaomi-15-Ultra", "5G",    3.5f,  0.6f,  268.0,  50.2 },
+        { "aa:bb:cc:11:22:04", "192.168.8.112", "Apple-TV-4K",     "有线",  0.42f, 0.08f, 920.0,  25.0 },
+        { "aa:bb:cc:11:22:05", "192.168.8.118", "Synology-NAS",    "有线",  0.05f, 0.12f, 1800.0, 248.0 },
+        { "aa:bb:cc:11:22:06", "192.168.8.124", "HomePod-mini",    "2.4G",  0.0f,  0.0f,   12.0,   2.6 },
+    };
+    st->client_count = 6;
+    for (int i = 0; i < 6; i++) {
+        snprintf(st->clients[i].mac, sizeof(st->clients[i].mac), "%s", dcli[i].mac);
+        snprintf(st->clients[i].ip, sizeof(st->clients[i].ip), "%s", dcli[i].ip);
+        snprintf(st->clients[i].name, sizeof(st->clients[i].name), "%s", dcli[i].name);
+        snprintf(st->clients[i].access, sizeof(st->clients[i].access), "%s", dcli[i].access);
+        st->clients[i].rx_bps = dcli[i].rx_mbps * 1000.0f * 1000.0f / 8.0f;
+        st->clients[i].tx_bps = dcli[i].tx_mbps * 1000.0f * 1000.0f / 8.0f;
+        st->clients[i].today_rx = (uint64_t)(dcli[i].today_rx_mb * 1024.0 * 1024.0);
+        st->clients[i].today_tx = (uint64_t)(dcli[i].today_tx_mb * 1024.0 * 1024.0);
+        st->clients[i].today_bytes = st->clients[i].today_rx + st->clients[i].today_tx;
+    }
+    /* Seed realistic 00..15h hourly traffic profile for primary demo client (MB per hour) */
+    static const float demo_hr_rx[16] = {
+        12, 8, 5, 4, 6, 10, 18, 45, 92, 165, 240, 118, 64, 195, 310, 148
+    };
+    static const float demo_hr_tx[16] = {
+        3, 2, 1, 1, 2, 3, 6, 14, 28, 42, 68, 35, 18, 52, 84, 38
+    };
+    for (int h = 0; h < 16; h++) {
+        st->clients[0].hourly_rx[h] = (uint64_t)(demo_hr_rx[h] * 1024.0f * 1024.0f);
+        st->clients[0].hourly_tx[h] = (uint64_t)(demo_hr_tx[h] * 1024.0f * 1024.0f);
+    }
+
+    /* Seed demo 5G & 2.4G Wi-Fi QR codes */
+    update_wifi_qr_slot(&st->wifi_qr[0], "5G", "GL-VB7200BE-7d0-5G", "maofan-demo-2026", false);
+    update_wifi_qr_slot(&st->wifi_qr[1], "2.4G", "GL-VB7200BE-7d0", "maofan-demo-2026", false);
 }
 
 /* =========================================================================
@@ -1726,15 +2744,30 @@ int main(int argc, char **argv) {
         tm_demo.tm_wday = 6; /* Sat */
         tm_demo.tm_hour = 1;
         tm_demo.tm_min = 32;
+        char outp[256];
         for (int p = 0; p < NUM_PAGES; p++) {
-            render_page(p, &demo, &tm_demo, 100, false);
-            char outp[256];
+            render_view(p, SUB_NONE, 0, "", 0, &demo, &tm_demo, 100, false);
             snprintf(outp, sizeof(outp), "%s/page_%d.ppm", dump_demo_dir, p);
             if (!save_ppm(outp)) {
                 fprintf(stderr, "Failed to write %s\n", outp);
                 return 1;
             }
         }
+        render_view(0, SUB_CLIENT_LIST, 0, "", 0, &demo, &tm_demo, 100, false);
+        snprintf(outp, sizeof(outp), "%s/sub_clients.ppm", dump_demo_dir);
+        if (!save_ppm(outp)) return 1;
+
+        struct tm tm_detail = tm_demo;
+        tm_detail.tm_hour = 15;
+        tm_detail.tm_min = 20;
+        render_view(0, SUB_CLIENT_DETAIL, 0, demo.clients[0].mac, 0, &demo, &tm_detail, 100, false);
+        snprintf(outp, sizeof(outp), "%s/sub_detail.ppm", dump_demo_dir);
+        if (!save_ppm(outp)) return 1;
+
+        render_view(3, SUB_WIFI_QR, 0, "", 0, &demo, &tm_demo, 100, false);
+        snprintf(outp, sizeof(outp), "%s/sub_wifi_qr.ppm", dump_demo_dir);
+        if (!save_ppm(outp)) return 1;
+
         return 0;
     }
 
@@ -1754,15 +2787,21 @@ int main(int argc, char **argv) {
         time_t tnow = time(NULL);
         struct tm tm_now;
         localtime_r(&tnow, &tm_now);
+        char outp[256];
         for (int p = 0; p < NUM_PAGES; p++) {
-            render_page(p, &st, &tm_now, 100, false);
-            char outp[256];
+            render_view(p, SUB_NONE, 0, "", 0, &st, &tm_now, 100, false);
             snprintf(outp, sizeof(outp), "%s/live_%d.ppm", dump_live_dir, p);
             if (!save_ppm(outp)) {
                 fprintf(stderr, "Failed to write %s\n", outp);
                 return 1;
             }
         }
+        render_view(0, SUB_CLIENT_LIST, 0, "", 0, &st, &tm_now, 100, false);
+        snprintf(outp, sizeof(outp), "%s/live_clients.ppm", dump_live_dir);
+        save_ppm(outp);
+        render_view(3, SUB_WIFI_QR, 0, "", 0, &st, &tm_now, 100, false);
+        snprintf(outp, sizeof(outp), "%s/live_wifi_qr.ppm", dump_live_dir);
+        save_ppm(outp);
         return 0;
     }
 
@@ -1845,6 +2884,11 @@ int main(int argc, char **argv) {
     double br_flash_until = 0.0;
     bool need_redraw = true;
 
+    mf_subpage_t subpage = SUB_NONE;
+    int client_page = 0;
+    char selected_mac[20] = "";
+    int qr_band_idx = 0;
+
     /* Touch tracking
      * GL-VB7200BE CST353X hardware calibration (matches gl_screen lv_evdev_set_calibration):
      *   X: 0..171 (normal left->right)
@@ -1872,10 +2916,15 @@ int main(int argc, char **argv) {
             if ((now - last_draw) >= 0.95) {
                 poll_all(&st, false);
             }
+            int max_cp = st.client_count > 0 ? (st.client_count - 1) / 4 : 0;
+            if (client_page > max_cp) client_page = max_cp;
+            if (client_page < 0) client_page = 0;
+
             time_t tnow = time(NULL);
             struct tm tm_now;
             localtime_r(&tnow, &tm_now);
-            render_page(page, &st, &tm_now, br_pcts[br_idx], now < br_flash_until);
+            render_view(page, subpage, client_page, selected_mac, qr_band_idx,
+                        &st, &tm_now, br_pcts[br_idx], now < br_flash_until);
             if (need_backlight_on) {
                 /* Unblank controller + flush fresh frame BEFORE turning backlight on (zero flash) */
                 if (g_fb_fd >= 0) ioctl(g_fb_fd, FBIOBLANK, FB_BLANK_UNBLANK);
@@ -1934,15 +2983,98 @@ int main(int argc, char **argv) {
                             int dx = cur_x - start_x;
                             int dy = cur_y - start_y;
                             if (abs(dx) >= 28 && abs(dx) > abs(dy)) {
-                                if (dx < 0) page = (page + 1) % NUM_PAGES;
-                                else page = (page + NUM_PAGES - 1) % NUM_PAGES;
-                                need_redraw = true;
+                                if (subpage == SUB_NONE) {
+                                    if (dx < 0) page = (page + 1) % NUM_PAGES;
+                                    else page = (page + NUM_PAGES - 1) % NUM_PAGES;
+                                    need_redraw = true;
+                                } else if (subpage == SUB_CLIENT_LIST) {
+                                    int total_pages = st.client_count > 0 ? (st.client_count + 3) / 4 : 1;
+                                    if (dx > 0) {
+                                        if (client_page > 0) client_page--;
+                                        else subpage = SUB_NONE;
+                                        need_redraw = true;
+                                    } else if (dx < 0 && client_page + 1 < total_pages) {
+                                        client_page++;
+                                        need_redraw = true;
+                                    }
+                                } else if (subpage == SUB_CLIENT_DETAIL) {
+                                    if (dx > 0) {
+                                        subpage = SUB_CLIENT_LIST;
+                                        need_redraw = true;
+                                    }
+                                } else if (subpage == SUB_WIFI_QR) {
+                                    if (dx > 0) {
+                                        subpage = SUB_NONE;
+                                        need_redraw = true;
+                                    } else if (dx < 0 && st.wifi_qr[0].valid && st.wifi_qr[0].qr_ok &&
+                                               st.wifi_qr[1].valid && st.wifi_qr[1].qr_ok) {
+                                        qr_band_idx = 1 - qr_band_idx;
+                                        need_redraw = true;
+                                    }
+                                }
                             } else if (abs(dx) < 28 && abs(dy) < 32) {
                                 /* Tap: use finger-down coordinate (start_x, start_y) to resist lift-off drift */
                                 int tx = start_x;
                                 int ty = start_y;
-                                if (page == 3) {
-                                    if (ty >= 246 && ty <= 312 && tx <= 85) {
+
+                                if (subpage == SUB_CLIENT_LIST) {
+                                    int total_pages = st.client_count > 0 ? (st.client_count + 3) / 4 : 1;
+                                    if (ty <= 48) {
+                                        subpage = SUB_NONE;
+                                        need_redraw = true;
+                                    } else if (ty >= 264 && total_pages > 1) {
+                                        if (tx < 86 && client_page > 0) {
+                                            client_page--;
+                                            need_redraw = true;
+                                        } else if (tx >= 86 && client_page + 1 < total_pages) {
+                                            client_page++;
+                                            need_redraw = true;
+                                        }
+                                    } else if (ty >= 49 && ty < 264) {
+                                        int row = (ty - 38) / 56;
+                                        int idx = client_page * 4 + row;
+                                        if (row >= 0 && row < 4 && idx < st.client_count) {
+                                            snprintf(selected_mac, sizeof(selected_mac), "%s", st.clients[idx].mac);
+                                            subpage = SUB_CLIENT_DETAIL;
+                                            need_redraw = true;
+                                        }
+                                    }
+                                } else if (subpage == SUB_CLIENT_DETAIL) {
+                                    if (ty <= 48) {
+                                        subpage = SUB_CLIENT_LIST;
+                                        need_redraw = true;
+                                    }
+                                } else if (subpage == SUB_WIFI_QR) {
+                                    if (ty <= 48) {
+                                        subpage = SUB_NONE;
+                                        need_redraw = true;
+                                    } else if (ty >= 40 && ty <= 78 &&
+                                               st.wifi_qr[0].valid && st.wifi_qr[0].qr_ok &&
+                                               st.wifi_qr[1].valid && st.wifi_qr[1].qr_ok) {
+                                        qr_band_idx = (tx < 86) ? 0 : 1;
+                                        need_redraw = true;
+                                    }
+                                } else if (page == 0) {
+                                    if (tx >= 76 && ty >= 262) {
+                                        poll_online_clients(&st);
+                                        client_page = 0;
+                                        subpage = SUB_CLIENT_LIST;
+                                        need_redraw = true;
+                                    } else if (tx >= 118) {
+                                        page = (page + 1) % NUM_PAGES;
+                                        need_redraw = true;
+                                    } else if (tx <= 54) {
+                                        page = (page + NUM_PAGES - 1) % NUM_PAGES;
+                                        need_redraw = true;
+                                    }
+                                } else if (page == 3) {
+                                    if (ty <= 48) {
+                                        /* Entire top bar opens Wi-Fi QR sub-page */
+                                        poll_wifi_qr_config(&st);
+                                        qr_band_idx = (st.wifi_qr[0].valid && st.wifi_qr[0].qr_ok) ? 0 : 1;
+                                        subpage = SUB_WIFI_QR;
+                                        need_redraw = true;
+                                    } else if (ty >= 246 && ty <= 312 && tx <= 85) {
                                         /* Brightness cycle */
                                         br_idx = (br_idx + 1) % 3;
                                         brightness = br_levels[br_idx];

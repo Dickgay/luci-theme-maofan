@@ -518,6 +518,8 @@ function load_daily_state(now_ts) {
 		wan_days: {},
 		wan_hourly_day: today_k,
 		wan_hourly: empty_hourly(),
+		device_hourly_day: today_k,
+		device_hourly: {},
 		known_clients: {}
 	};
 	for (let p in [DAILY_RAM_PATH, DAILY_FLASH_PATH]) {
@@ -534,6 +536,18 @@ function load_daily_state(now_ts) {
 				state.wan_days = parsed.wan_days;
 			if (parsed.wan_hourly_day == today_k && type(parsed.wan_hourly) == 'array' && length(parsed.wan_hourly) == 24)
 				state.wan_hourly = parsed.wan_hourly;
+			if (parsed.device_hourly_day == today_k && type(parsed.device_hourly) == 'object') {
+				for (let mac, arr in parsed.device_hourly) {
+					if (type(arr) == 'array' && length(arr) == 24) {
+						let clean = [];
+						for (let h = 0; h < 24; h++) {
+							let hp = arr[h];
+							push(clean, (type(hp) == 'array' && length(hp) >= 2) ? [+hp[0] || 0, +hp[1] || 0] : [0, 0]);
+						}
+						state.device_hourly[mac] = clean;
+					}
+				}
+			}
 			if (type(parsed.known_clients) == 'object')
 				state.known_clients = parsed.known_clients;
 			return state;
@@ -547,6 +561,8 @@ let daily_days = daily_init.days;
 let wan_days = daily_init.wan_days;
 let wan_hourly_day = daily_init.wan_hourly_day;
 let wan_hourly = daily_init.wan_hourly;
+let device_hourly_day = daily_init.device_hourly_day;
+let device_hourly = daily_init.device_hourly;
 let known_clients = daily_init.known_clients;
 let daily_dirty = false;
 let last_daily_day = date_key(time());
@@ -588,14 +604,22 @@ function prune_daily_days(now_ts) {
 
 function build_daily_payload(now_ts) {
 	prune_daily_days(now_ts);
+	let today_k = date_key(now_ts);
+	if (device_hourly_day != today_k) {
+		device_hourly_day = today_k;
+		device_hourly = {};
+		daily_dirty = true;
+	}
 	return {
 		version: 2,
 		updated: now_ts,
-		today: date_key(now_ts),
+		today: today_k,
 		days: daily_days,
 		wan_days: wan_days,
 		wan_hourly_day: wan_hourly_day,
 		wan_hourly: wan_hourly,
+		device_hourly_day: device_hourly_day,
+		device_hourly: device_hourly,
 		known_clients: known_clients
 	};
 }
@@ -1187,6 +1211,24 @@ book_ledger_delta = function(mac, src, drx, dtx, mono, tk) {
 		acc[0] += added[0];
 		acc[1] += added[1];
 		daily_days[tk][mac] = acc;
+
+		let lt_d = localtime(time());
+		let d_day = sprintf('%04d-%02d-%02d', lt_d.year, lt_d.mon, lt_d.mday);
+		if (device_hourly_day != d_day) {
+			device_hourly_day = d_day;
+			device_hourly = {};
+		}
+		let dhr = lt_d.hour ?? 0;
+		if (dhr >= 0 && dhr < 24) {
+			let dh = device_hourly[mac];
+			if (!dh) {
+				dh = empty_hourly();
+				device_hourly[mac] = dh;
+			}
+			dh[dhr][0] += added[0];
+			dh[dhr][1] += added[1];
+		}
+
 		daily_dirty = true;
 		return true;
 	}

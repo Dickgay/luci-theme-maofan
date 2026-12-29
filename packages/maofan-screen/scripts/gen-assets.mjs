@@ -18,8 +18,8 @@ if (!pathMatch) throw new Error('Cannot extract cat-logo.svg path');
 const CAT_D = pathMatch[1];
 
 const ASCII = Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i)).join('');
-const SYMS = '↑↓·°—';
-const CN = '实时流量上传下载今日台在线网络状态公内无有未连接检测中离线动态拨号静态无线中继蜂窝共享活跃拥塞控制加速硬件软件开启内存存储云帆月日周一二三四五六正常断开亮度息屏';
+const SYMS = '↑↓·°—‹›';
+const CN = '实时流量上传下载今日台在线网络状态公内无有未连接检测中离线动态拨号静态无线中继蜂窝共享活跃拥塞控制加速硬件软件开启内存存储云帆月日周一二三四五六正常断开亮度息屏设备详情暂页轻点查看扫码相机或微信顶栏返回配置主峰值';
 
 function uniqueSorted(str) {
   return [...new Set([...str])].sort((a, b) => a.codePointAt(0) - b.codePointAt(0));
@@ -30,12 +30,14 @@ const FONTS = [
   { name: 'font_40', size: 40, weight: 800, tabular: false, family: '"SF Pro Display", "PingFang SC", -apple-system, sans-serif', chars: uniqueSorted('0123456789NAT公网离线检测中未') },
   { name: 'font_38', size: 38, weight: 800, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789.-') },
   { name: 'font_30', size: 30, weight: 800, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789.-') },
+  { name: 'font_24', size: 24, weight: 800, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789.-') },
   { name: 'font_18', size: 18, weight: 700, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789°.-') },
   { name: 'font_14', size: 14, weight: 600, tabular: true, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + SYMS + CN) },
   { name: 'font_13', size: 13, weight: 500, tabular: true, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + SYMS + CN) },
+  { name: 'font_11', size: 11, weight: 500, tabular: true, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + '↑↓·' + '上传下载有线峰值今日暂无流量') },
 ];
 
-// Crisp bottom action icons rasterized onto 4-bit AA alpha bitmaps
+// Crisp bottom action & top-right QR icons rasterized onto 4-bit AA alpha bitmaps
 const WIRE_ICONS = [
   {
     name: 'icon_sun', w: 15, h: 15, vb: 16,
@@ -48,6 +50,17 @@ const WIRE_ICONS = [
     name: 'icon_moon', w: 15, h: 15, vb: 16,
     fillPaths: [
       'M12.8 9.9A5.4 5.4 0 1 1 6.1 3.2a4.3 4.3 0 0 0 6.7 6.7Z',
+    ]
+  },
+  {
+    name: 'icon_qr', w: 16, h: 16, vb: 16,
+    strokes: [
+      { rrect: [1.6, 1.6, 4.8, 4.8, 0.9], sw: 1.4 },
+      { rrect: [9.6, 1.6, 4.8, 4.8, 0.9], sw: 1.4 },
+      { rrect: [1.6, 9.6, 4.8, 4.8, 0.9], sw: 1.4 },
+    ],
+    fillPaths: [
+      'M9.2 9.2h2.2v2.2H9.2zM12.4 9.2H14.6v2.2h-2.2zM12.4 12.4H14.6v2.2h-2.2zM9.2 12.4h2.2v2.2H9.2z',
     ]
   }
 ];
