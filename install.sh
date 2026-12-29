@@ -6,7 +6,7 @@
 set -eu
 
 REPO="huladabang/luci-theme-maofan"
-DEFAULT_VER="1.3.4"
+DEFAULT_VER="1.3.5"
 DEFAULT_REL="r1"
 META_URL="https://mao.fan/openwrt/theme/latest.json"
 API_URL="https://api.github.com/repos/${REPO}/releases/latest"
@@ -161,23 +161,28 @@ do_uninstall() {
 
 	[ -x /etc/init.d/maofan-collector ] && /etc/init.d/maofan-collector stop >/dev/null 2>&1 || true
 	[ -x /etc/init.d/maofan-collector ] && /etc/init.d/maofan-collector disable >/dev/null 2>&1 || true
+	if [ -x /etc/init.d/maofan-screen ]; then
+		/etc/init.d/maofan-screen stop >/dev/null 2>&1 || true
+		/etc/init.d/maofan-screen disable >/dev/null 2>&1 || true
+		log "已停止 MaoFan 副屏并恢复原厂屏幕"
+	fi
 
 	if command -v opkg >/dev/null 2>&1; then
-		opkg remove luci-theme-maofan luci-app-maofan maofan-data >/dev/null 2>&1 || true
+		opkg remove maofan-screen luci-theme-maofan luci-app-maofan maofan-data >/dev/null 2>&1 || true
 	fi
 
 	if [ -f "$MANIFEST_FILE" ]; then
 		while IFS= read -r fpath; do
 			[ -n "$fpath" ] || continue
 			case "$fpath" in
-				/etc/config/maofan) continue ;;
+				/etc/config/maofan|/etc/config/maofan_screen) continue ;;
 			esac
 			rm -f "$fpath" 2>/dev/null || true
 		done < "$MANIFEST_FILE"
 		rm -f "$MANIFEST_FILE"
 	fi
 
-	rm -rf /usr/libexec/maofan-stun /tmp/maofan-history.json /tmp/maofan-history.json.new /tmp/maofan-nat.json /tmp/maofan-wallpapers.json /tmp/luci-indexcache* /tmp/luci-modulecache
+	rm -rf /usr/libexec/maofan-stun /usr/libexec/maofan-screen /etc/init.d/maofan-screen /tmp/maofan-history.json /tmp/maofan-history.json.new /tmp/maofan-nat.json /tmp/maofan-wallpapers.json /tmp/luci-indexcache* /tmp/luci-modulecache
 	[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1 || true
 	log "卸载完成（已保留 /etc/config/maofan 及全部网络配置）。"
 	exit 0
@@ -302,6 +307,18 @@ download_asset() {
 PKG1="maofan-data_${PKG_VER}_all.ipk"
 PKG2="luci-app-maofan_${PKG_VER}_all.ipk"
 PKG3="luci-theme-maofan_${PKG_VER}_all.ipk"
+PKG_SCREEN="maofan-screen_${PKG_VER}_aarch64.ipk"
+
+detect_screen_support() {
+	case "$(uname -m 2>/dev/null || true)" in
+		aarch64|arm64) ;;
+		*) return 1 ;;
+	esac
+	[ -c /dev/fb0 ] || return 1
+	[ "$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || true)" = "172,320" ] || return 1
+	[ "$(cat /sys/class/graphics/fb0/bits_per_pixel 2>/dev/null || true)" = "16" ] || return 1
+	return 0
+}
 
 detect_stun_arch() {
 	m="$(uname -m 2>/dev/null || true)"
@@ -347,6 +364,18 @@ if [ -n "$STUN_ASSET" ]; then
 	fi
 fi
 
+SCREEN_SUPPORTED=0
+SCREEN_DOWNLOADED=0
+if detect_screen_support; then
+	SCREEN_SUPPORTED=1
+	log "检测到 172x320 1.47 寸副屏硬件，正在下载 ${PKG_SCREEN}（约 155 KB）..."
+	if download_asset "$PKG_SCREEN"; then
+		SCREEN_DOWNLOADED=1
+	else
+		warn "下载 ${PKG_SCREEN} 失败，跳过副屏组件安装（稍后可在设置中一键安装）"
+	fi
+fi
+
 # 可选 SHA256 完整性校验（仅校验当前已下载的文件）
 if command -v sha256sum >/dev/null 2>&1 && download_asset "SHA256SUMS.txt"; then
 	log "正在校验安装包 SHA256..."
@@ -356,6 +385,14 @@ if command -v sha256sum >/dev/null 2>&1 && download_asset "SHA256SUMS.txt"; then
 	done
 	if [ "$STUN_DOWNLOADED" -eq 1 ]; then
 		grep "  ${STUN_ASSET}\$" "$TMP_DIR/SHA256SUMS.txt" >> "$TMP_DIR/verify.sums" || true
+	fi
+	if [ "$SCREEN_DOWNLOADED" -eq 1 ]; then
+		if grep "  ${PKG_SCREEN}\$" "$TMP_DIR/SHA256SUMS.txt" >> "$TMP_DIR/verify.sums" 2>/dev/null; then
+			:
+		else
+			warn "SHA256SUMS.txt 中未包含 ${PKG_SCREEN}，已跳过副屏安装"
+			SCREEN_DOWNLOADED=0
+		fi
 	fi
 	if [ -s "$TMP_DIR/verify.sums" ]; then
 		(cd "$TMP_DIR" && sha256sum -c verify.sums >/dev/null 2>&1) || \
@@ -480,6 +517,59 @@ install_via_opkg() {
 	install_via_unpack
 }
 
+install_screen_unpack() {
+	log "正在以兼容解包模式安装副屏组件（${PKG_SCREEN}）..."
+	mkdir -p /etc/maofan "$TMP_DIR/unpack_screen"
+	had_sc_cfg=0
+	[ -f /etc/config/maofan_screen ] && had_sc_cfg=1
+	[ "$had_sc_cfg" -eq 1 ] && cp -p /etc/config/maofan_screen "$TMP_DIR/maofan_screen.cfg.bak"
+
+	# Stop running daemon before overwriting ELF binary to avoid ETXTBSY
+	if [ -x /etc/init.d/maofan-screen ]; then
+		MAOFAN_SCREEN_RESTARTING=1 /etc/init.d/maofan-screen stop >/dev/null 2>&1 || true
+	fi
+
+	tar -xzf "$TMP_DIR/$PKG_SCREEN" -C "$TMP_DIR/unpack_screen" || return 1
+	[ -f "$TMP_DIR/unpack_screen/data.tar.gz" ] || return 1
+	tar -tzf "$TMP_DIR/unpack_screen/data.tar.gz" | sed -n 's:^\./:/:p' >> "$TMP_DIR/screen_manifest.raw" || true
+	tar -xzf "$TMP_DIR/unpack_screen/data.tar.gz" -C / || return 1
+
+	if [ "$had_sc_cfg" -eq 1 ]; then
+		mv -f "$TMP_DIR/maofan_screen.cfg.bak" /etc/config/maofan_screen
+	fi
+
+	if [ -f "$MANIFEST_FILE" ] && [ -s "$TMP_DIR/screen_manifest.raw" ]; then
+		cat "$MANIFEST_FILE" "$TMP_DIR/screen_manifest.raw" | sort -u > "$TMP_DIR/manifest.merged"
+		mv -f "$TMP_DIR/manifest.merged" "$MANIFEST_FILE"
+	fi
+
+	[ -x /etc/init.d/maofan-screen ] && /etc/init.d/maofan-screen enable >/dev/null 2>&1 || true
+	[ -x /etc/init.d/maofan-screen ] && /etc/init.d/maofan-screen restart >/dev/null 2>&1 || true
+}
+
+install_screen_pkg() {
+	[ "$SCREEN_DOWNLOADED" -eq 1 ] || return 0
+	if [ "$PKG_MGR" = "opkg" ]; then
+		if [ -x /etc/init.d/maofan-screen ]; then
+			MAOFAN_SCREEN_RESTARTING=1 /etc/init.d/maofan-screen stop >/dev/null 2>&1 || true
+		fi
+		if opkg install "$TMP_DIR/$PKG_SCREEN"; then
+			log "已通过 opkg 安装并启动 MaoFan 副屏组件"
+			return 0
+		fi
+		if opkg install --nodeps "$TMP_DIR/$PKG_SCREEN"; then
+			log "已通过 opkg (--nodeps) 安装并启动 MaoFan 副屏组件"
+			return 0
+		fi
+		warn "opkg 安装副屏包受限，自动回退兼容解包模式..."
+	fi
+	if install_screen_unpack; then
+		log "已安装并启动 MaoFan 副屏组件（可在设置页随时开关或恢复原厂屏）"
+	else
+		warn "副屏组件安装失败（不影响主题与仪表盘正常使用）"
+	fi
+}
+
 ensure_deps
 if [ "$PKG_MGR" = "opkg" ]; then
 	install_via_opkg
@@ -487,6 +577,7 @@ else
 	install_via_unpack
 fi
 install_stun_bin
+install_screen_pkg
 
 # 清理 LuCI 缓存并重载 rpcd（若新注册的 ubus 接口未生效则自动 restart）
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache

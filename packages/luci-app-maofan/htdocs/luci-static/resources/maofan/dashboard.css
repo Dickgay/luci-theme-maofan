@@ -117,6 +117,7 @@ html[data-darkmode="true"] .mf-dashboard {
 .mf-update-modal {
 	width: min(460px, 94vw);
 	max-height: calc(100vh - 32px);
+	max-height: calc(100dvh - 24px);
 	display: flex;
 	flex-direction: column;
 	overflow: hidden;
@@ -131,6 +132,8 @@ html[data-darkmode="true"] .mf-dashboard {
 	flex: 1 1 auto;
 	min-height: 0;
 	overflow-y: auto;
+	overscroll-behavior: contain;
+	-webkit-overflow-scrolling: touch;
 	padding: 16px 22px 18px;
 	display: flex;
 	flex-direction: column;
@@ -5090,5 +5093,79 @@ html[data-darkmode="true"] .mf-sort-menu {
 	}
 	.mf-set-foot-actions {
 		justify-content: flex-end;
+	}
+	.mf-modal-backdrop {
+		padding: 12px;
+	}
+}
+
+/* #125 Lock background scroll when any MaoFan modal or drawer is open */
+html.mf-modal-open,
+html.mf-modal-open body {
+	overflow: hidden !important;
+	overscroll-behavior: none;
+}
+
+.mf-overlay-backdrop,
+.mf-upd-notes,
+.mf-cm-body,
+.mf-drawer-body {
+	overscroll-behavior: contain;
+	-webkit-overflow-scrolling: touch;
+}
+
+.mf-set-screen-install-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	flex-wrap: wrap;
+}
+
+.mf-set-screen-install-btn {
+	height: 32px;
+	padding: 0 13px;
+	border-radius: 9px;
+	border: none;
+	background: var(--mf-accent);
+	color: #ffffff;
+	font-size: 12.5px;
+	font-weight: 600;
+	cursor: pointer;
+	transition: opacity 0.15s ease;
+}
+
+.mf-set-screen-install-btn:disabled {
+	opacity: 0.6;
+	cursor: default;
+}
+
+/* Keep the clients table inside its card when the bottom row is two columns (PR #113) */
+@media (min-width: 521px) and (max-width: 1480px) {
+	.mf-table th,
+	.mf-table td {
+		padding-left: 8px;
+		padding-right: 8px;
+	}
+	.mf-dev-cell {
+		gap: 8px;
+	}
+	.mf-dev-name {
+		max-width: 145px;
+	}
+	.mf-spark {
+		width: 48px;
+	}
+	.mf-rate-cell {
+		gap: 5px;
+	}
+	.mf-rate-num {
+		min-width: 48px;
+	}
+}
+
+@media (min-width: 1181px) and (max-width: 1360px) {
+	.mf-row-bottom {
+		grid-template-columns: minmax(0, 1fr);
 	}
 }

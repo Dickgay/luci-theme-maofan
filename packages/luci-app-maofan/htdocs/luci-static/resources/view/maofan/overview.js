@@ -63,7 +63,7 @@ var configImport = rpc.declare({
 var upgradeStart = rpc.declare({
 	object: 'maofan',
 	method: 'upgrade_start',
-	params: ['use_mirror', 'target'],
+	params: ['use_mirror', 'target', 'screen_only'],
 	expect: {}
 });
 
@@ -191,7 +191,11 @@ return view.extend({
 			},
 			upgradeStart: function(opts) {
 				opts = opts || {};
-				return upgradeStart(opts.use_mirror !== false, opts.target ? String(opts.target) : '');
+				return upgradeStart(
+					opts.use_mirror !== false,
+					opts.target ? String(opts.target) : '',
+					!!opts.screen_only
+				);
 			},
 			upgradeStatus: function() {
 				return upgradeStatus();

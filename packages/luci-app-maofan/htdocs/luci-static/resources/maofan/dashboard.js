@@ -3,7 +3,7 @@
 'require maofan.core as core';
 'require maofan.overlays as overlays';
 
-var VERSION = '1.3.4';
+var VERSION = '1.3.5';
 var SVG_NS = 'http://www.w3.org/2000/svg';
 var DEFAULT_VISIBLE_DEVICES = 6;
 
@@ -937,6 +937,7 @@ function mount(root, api) {
 		window.removeEventListener('maofan-open-settings', onOpenSettingsEvent);
 		if (settingsModal)
 			settingsModal.close();
+		document.documentElement.classList.remove('mf-modal-open');
 		if (updateModal)
 			updateModal.close();
 		if (connModal && connModal.destroy)
@@ -1231,6 +1232,8 @@ function mount(root, api) {
 			openState = false;
 			stopPolling();
 			backdrop.classList.remove('is-open');
+			if (!document.querySelector('.mf-overlay-backdrop.is-open'))
+				document.documentElement.classList.remove('mf-modal-open');
 			setTimeout(function() {
 				if (!openState)
 					backdrop.style.display = 'none';
@@ -1302,6 +1305,7 @@ function mount(root, api) {
 				backdrop.style.display = 'flex';
 				requestAnimationFrame(function() {
 					backdrop.classList.add('is-open');
+					document.documentElement.classList.add('mf-modal-open');
 				});
 				if (canOnline) {
 					api.upgradeStatus().then(function(st) {
@@ -1396,8 +1400,10 @@ function mount(root, api) {
 			el('span', '', '开启静默版本更新提醒（每 24 小时检查一次）')
 		]);
 
-		/* Optional GL-VB7200BE 1.47" Screen controls (only visible when hardware + daemon detected) */
+		/* Optional GL-VB7200BE 1.47" Screen controls (only visible when V7 172x320 hardware is detected) */
 		var hasScreenFeature = false;
+		var scInstalling = false;
+		var scPollTimer = null;
 		var scEnableCheck = document.createElement('input');
 		scEnableCheck.type = 'checkbox';
 		scEnableCheck.className = 'mf-set-checkbox';
@@ -1411,9 +1417,9 @@ function mount(root, api) {
 		var scPageSelect = el('select', 'mf-set-input mf-set-screen-select');
 		[
 			['0', '实时流量'],
-			['1', '上网状态'],
-			['2', '硬件监控'],
-			['3', '桌搭时钟']
+			['1', '网络状态'],
+			['2', '硬件状态'],
+			['3', '云帆 V7 时钟']
 		].forEach(function(opt) {
 			var o = document.createElement('option');
 			o.value = opt[0];
@@ -1460,8 +1466,85 @@ function mount(root, api) {
 			makeMiniField('自动息屏', scSleepSelect)
 		]);
 		var scHint = el('p', 'mf-set-hint', '关闭后自动恢复原厂屏幕；息屏后轻点屏幕任意位置唤醒。');
+
+		/* One-click V7 screen companion installer shown when hardware is detected but maofan-screen is not yet installed */
+		var scInstallTitle = el('span', 'mf-set-label', '检测到云帆 V7 1.47 寸副屏');
+		var scInstallBadge = el('span', 'mf-set-screen-badge is-off', '未安装');
+		var scInstallHead = add(el('div', 'mf-set-screen-head'), [scInstallTitle, scInstallBadge]);
+		var scInstallHint = el('p', 'mf-set-hint', '原生零依赖 C 渲染引擎（约 155 KB，内存 < 500 KB），安装后自动接管副屏并支持随时切回原厂屏。');
+		var scInstallBtn = el('button', 'mf-set-screen-install-btn', '一键安装并开启副屏');
+		scInstallBtn.type = 'button';
+		var scInstallRow = add(el('div', 'mf-set-screen-install-row'), [scInstallBtn]);
+		var scInstallWrap = add(el('div', 'mf-set-screen-box'), [scInstallHead, scInstallHint, scInstallRow]);
+		scInstallWrap.style.display = 'none';
+
 		var scBox = add(el('div', 'mf-set-screen-box'), [scHead, scGrid, scHint]);
 		scBox.style.display = 'none';
+
+		function stopScreenInstallPoll() {
+			if (scPollTimer) {
+				clearTimeout(scPollTimer);
+				scPollTimer = null;
+			}
+		}
+
+		async function pollScreenInstall() {
+			if (!scInstalling || !api.upgradeStatus)
+				return;
+			try {
+				var st = await api.upgradeStatus();
+				if (!scInstalling)
+					return;
+				if (st && st.state === 'running') {
+					setText(scInstallBtn, st.message ? ('安装中：' + st.message) : '正在安装副屏组件…');
+					scPollTimer = setTimeout(pollScreenInstall, 800);
+				} else if (st && st.state === 'done') {
+					scInstalling = false;
+					scInstallBtn.disabled = false;
+					setText(scInstallBtn, '一键安装并开启副屏');
+					setMsg('云帆 V7 副屏组件已安装并启动！', false);
+					try {
+						var snap = await api.snapshot(false);
+						if (snap && snap.settings) {
+							if (latest) latest.settings = snap.settings;
+							populateForm(snap.settings);
+						}
+					} catch (e) {}
+					schedule(300);
+				} else if (st && st.state === 'error') {
+					scInstalling = false;
+					scInstallBtn.disabled = false;
+					setText(scInstallBtn, '重试安装副屏');
+					setMsg('副屏安装失败：' + (st.message || '请检查网络连接'), true);
+				} else {
+					scPollTimer = setTimeout(pollScreenInstall, 800);
+				}
+			} catch (e) {
+				if (scInstalling)
+					scPollTimer = setTimeout(pollScreenInstall, 1200);
+			}
+		}
+
+		scInstallBtn.onclick = async function() {
+			if (scInstalling || !api.upgradeStart || !api.upgradeStatus)
+				return;
+			scInstalling = true;
+			scInstallBtn.disabled = true;
+			setText(scInstallBtn, '正在下载副屏组件…');
+			setMsg('', false);
+			try {
+				var res = await api.upgradeStart({ use_mirror: true, target: VERSION, screen_only: true });
+				if (!res || res.ok === false)
+					throw Error((res && res.error) || '无法启动副屏安装');
+				stopScreenInstallPoll();
+				scPollTimer = setTimeout(pollScreenInstall, 700);
+			} catch (e) {
+				scInstalling = false;
+				scInstallBtn.disabled = false;
+				setText(scInstallBtn, '重试安装副屏');
+				setMsg('副屏安装失败：' + (e.message || e), true);
+			}
+		};
 
 		function syncScreenControlsState() {
 			var on = !!scEnableCheck.checked;
@@ -1640,6 +1723,7 @@ function mount(root, api) {
 			makeField('温度显示方式', [tempSelect]),
 			makeField('自定义品牌标题', [brandInput]),
 			makeField('登录页壁纸模式', [wpSelect]),
+			scInstallWrap,
 			scBox,
 			updLabel,
 			backupRow,
@@ -1730,10 +1814,14 @@ function mount(root, api) {
 
 		function close() {
 			setBackupPop(false);
+			stopScreenInstallPoll();
+			scInstalling = false;
 			if (!openState)
 				return;
 			openState = false;
 			backdrop.classList.remove('is-open');
+			if (!document.querySelector('.mf-overlay-backdrop.is-open'))
+				document.documentElement.classList.remove('mf-modal-open');
 			setTimeout(function() {
 				if (!openState)
 					backdrop.style.display = 'none';
@@ -1798,7 +1886,8 @@ function mount(root, api) {
 
 			var sc = st.screen;
 			hasScreenFeature = !!(sc && sc.installed);
-			if (hasScreenFeature) {
+			if (sc && sc.supported && sc.installed) {
+				scInstallWrap.style.display = 'none';
 				scBox.style.display = '';
 				scEnableCheck.checked = sc.enabled !== false;
 				scStatusBadge.className = 'mf-set-screen-badge ' + (sc.running ? 'is-on' : 'is-off');
@@ -1810,8 +1899,15 @@ function mount(root, api) {
 				var sl = String(sc.sleep_sec != null ? sc.sleep_sec : 0);
 				scSleepSelect.value = (['0', '60', '300', '600', '1800'].indexOf(sl) >= 0) ? sl : '0';
 				syncScreenControlsState();
+			} else if (sc && sc.supported && !sc.installed) {
+				scBox.style.display = 'none';
+				scInstallWrap.style.display = '';
+				scInstallBtn.disabled = scInstalling;
+				if (!scInstalling)
+					setText(scInstallBtn, '一键安装并开启副屏');
 			} else {
 				scBox.style.display = 'none';
+				scInstallWrap.style.display = 'none';
 			}
 		}
 
@@ -1901,6 +1997,7 @@ function mount(root, api) {
 				backdrop.style.display = 'flex';
 				requestAnimationFrame(function() {
 					backdrop.classList.add('is-open');
+					document.documentElement.classList.add('mf-modal-open');
 				});
 			},
 			close: close,

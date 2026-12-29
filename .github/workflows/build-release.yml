@@ -30,6 +30,7 @@ jobs:
         run: |
           sh -n install.sh
           sh -n packages/maofan-data/root/usr/libexec/maofan-upgrade.sh
+          sh -n packages/maofan-screen/root/etc/init.d/maofan-screen
           node --check packages/luci-app-maofan/htdocs/luci-static/resources/maofan/core.js
           node --check packages/luci-app-maofan/htdocs/luci-static/resources/maofan/dashboard.js
           node --check packages/luci-app-maofan/htdocs/luci-static/resources/maofan/overlays.js
@@ -39,9 +40,9 @@ jobs:
           python3 scripts/check-js.py
           node --test tests/core.test.mjs
 
-      - name: Build static musl maofan-stun for all OpenWrt architectures
+      - name: Build static musl binaries (maofan-stun & maofan-screen)
         run: |
-          mkdir -p release-assets
+          mkdir -p release-assets dist
           CFLAGS="-Os -s -static -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections"
           SRC="packages/maofan-stun/src/maofan-stun.c"
 
@@ -53,17 +54,19 @@ jobs:
           zig cc -target mips-linux-musl      -msoft-float $CFLAGS "$SRC" -o release-assets/maofan-stun-linux-mips
           zig cc -target riscv64-linux-musl   $CFLAGS "$SRC" -o release-assets/maofan-stun-linux-riscv64
 
-          chmod +x release-assets/maofan-stun-linux-*
+          zig cc -target aarch64-linux-musl   $CFLAGS packages/maofan-screen/src/maofan-screen.c -lm -o dist/maofan-screen-linux-arm64
+
+          chmod +x release-assets/maofan-stun-linux-* dist/maofan-screen-linux-arm64
           ./release-assets/maofan-stun-linux-amd64 -V
-          file release-assets/maofan-stun-linux-*
-          ls -lh release-assets/maofan-stun-linux-*
+          file release-assets/maofan-stun-linux-* dist/maofan-screen-linux-arm64
+          ls -lh release-assets/maofan-stun-linux-* dist/maofan-screen-linux-arm64
 
       - name: Build OpenWrt .ipk packages & SHA256SUMS.txt
         run: |
-          python3 scripts/build-ipk.py
+          MAOFAN_SCREEN_BIN=dist/maofan-screen-linux-arm64 python3 scripts/build-ipk.py
           python3 tests/check_packages.py
-          cp dist/*_all.ipk release-assets/
-          (cd release-assets && sha256sum *_all.ipk maofan-stun-linux-* > SHA256SUMS.txt)
+          cp dist/*.ipk release-assets/
+          (cd release-assets && sha256sum *.ipk maofan-stun-linux-* > SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
 
       - name: Upload workflow artifacts
