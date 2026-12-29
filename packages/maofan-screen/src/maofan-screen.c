@@ -505,6 +505,8 @@ typedef enum {
     SUB_WIFI_QR = 3
 } mf_subpage_t;
 
+#define DETAIL_HIST_LEN 30
+
 typedef struct {
     char mac[20];
     char ip[20];
@@ -515,8 +517,6 @@ typedef struct {
     uint64_t today_rx;
     uint64_t today_tx;
     uint64_t today_bytes;
-    uint64_t hourly_rx[24];
-    uint64_t hourly_tx[24];
 } mf_client_t;
 
 typedef struct {
@@ -585,6 +585,8 @@ typedef struct {
     bool detail_live_valid;
     float detail_rx_bps;
     float detail_tx_bps;
+    float detail_rx_hist[DETAIL_HIST_LEN];
+    float detail_tx_hist[DETAIL_HIST_LEN];
 
     /* Main Wi-Fi QR Codes ([0]=5G, [1]=2.4G) */
     mf_wifi_qr_t wifi_qr[2];
@@ -1541,15 +1543,6 @@ static void poll_online_clients(mf_state_t *st) {
         const char *kc_obj = kc_s ? strchr(kc_s, '{') : NULL;
         const char *kc_end = kc_obj ? json_find_obj_end(kc_obj) : NULL;
 
-        const char *dh_obj = NULL, *dh_end = NULL;
-        char dh_day[16] = "";
-        if (today[0] && json_get_str(dbuf, "device_hourly_day", dh_day, sizeof(dh_day)) &&
-            strcmp(dh_day, today) == 0) {
-            const char *dhs = strstr(dbuf, "\"device_hourly\"");
-            dh_obj = dhs ? strchr(dhs, '{') : NULL;
-            dh_end = dh_obj ? json_find_obj_end(dh_obj) : NULL;
-        }
-
         for (int i = 0; i < cnt; i++) {
             char mkey[24];
             snprintf(mkey, sizeof(mkey), "\"%s\"", list[i].mac);
@@ -1595,27 +1588,6 @@ static void poll_online_clients(mf_state_t *st) {
                         else if (strstr(acc, "5 GHz")) strcpy(list[i].access, "5G");
                         else if (strstr(acc, "2.4 GHz")) strcpy(list[i].access, "2.4G");
                         else if (strstr(acc, "有线")) strcpy(list[i].access, "有线");
-                    }
-                }
-            }
-            if (dh_obj && dh_end) {
-                const char *mp = find_in_range(dh_obj, dh_end, mkey);
-                const char *lb = mp ? strchr(mp, '[') : NULL;
-                if (lb && lb < dh_end && (size_t)(lb - mp) < 32) {
-                    const char *p = lb + 1;
-                    for (int h = 0; h < 24 && p < dh_end && *p; h++) {
-                        while (p < dh_end && *p && *p != '[' && *p != ']') p++;
-                        if (p >= dh_end || *p != '[') break;
-                        char *end = NULL;
-                        double rx = strtod(p + 1, &end);
-                        if (!end || end >= dh_end) break;
-                        while (*end == ',' || *end == ' ') end++;
-                        double tx = strtod(end, &end);
-                        if (rx >= 0) list[i].hourly_rx[h] = (uint64_t)rx;
-                        if (tx >= 0) list[i].hourly_tx[h] = (uint64_t)tx;
-                        p = end ? end : p + 1;
-                        while (p < dh_end && *p && *p != ']') p++;
-                        if (p < dh_end && *p == ']') p++;
                     }
                 }
             }
@@ -1749,7 +1721,65 @@ static bool detail_read_wifi_link_bytes(const char *iface, const char *sta_mac,
     return true;
 }
 
-static void detail_resolve_target(mf_state_t *st, const char *mac) {
+static void detail_push_hist(mf_state_t *st, float rx_bps, float tx_bps) {
+    memmove(st->detail_rx_hist, st->detail_rx_hist + 1, sizeof(float) * (DETAIL_HIST_LEN - 1));
+    memmove(st->detail_tx_hist, st->detail_tx_hist + 1, sizeof(float) * (DETAIL_HIST_LEN - 1));
+    st->detail_rx_hist[DETAIL_HIST_LEN - 1] = rx_bps > 0.0f ? rx_bps : 0.0f;
+    st->detail_tx_hist[DETAIL_HIST_LEN - 1] = tx_bps > 0.0f ? tx_bps : 0.0f;
+}
+
+static void detail_seed_history(mf_state_t *st, const char *mac) {
+    memset(st->detail_rx_hist, 0, sizeof(st->detail_rx_hist));
+    memset(st->detail_tx_hist, 0, sizeof(st->detail_tx_hist));
+    if (!mac || !mac[0]) return;
+
+    char *hbuf = read_file_buf("/tmp/maofan-history.json", 196608, NULL);
+    if (!hbuf) return;
+    const char *devs_s = strstr(hbuf, "\"devices\"");
+    const char *devs_obj = devs_s ? strchr(devs_s, '{') : NULL;
+    const char *devs_end = devs_obj ? json_find_obj_end(devs_obj) : NULL;
+    if (devs_obj && devs_end) {
+        char mkey[24];
+        snprintf(mkey, sizeof(mkey), "\"%s\"", mac);
+        const char *mp = find_in_range(devs_obj, devs_end, mkey);
+        const char *ob = mp ? strchr(mp, '{') : NULL;
+        const char *cb = (ob && ob < devs_end) ? json_find_obj_end(ob) : NULL;
+        if (ob && cb && cb <= devs_end) {
+            const char *hs = find_in_range(ob, cb, "\"history\"");
+            const char *lb = hs ? strchr(hs, '[') : NULL;
+            if (lb && lb < cb) {
+                float tmp_rx[DETAIL_HIST_LEN], tmp_tx[DETAIL_HIST_LEN];
+                int n = 0;
+                const char *p = lb + 1;
+                while (p < cb && *p && n < DETAIL_HIST_LEN) {
+                    while (p < cb && *p && *p != '[' && *p != ']') p++;
+                    if (p >= cb || *p != '[') break;
+                    char *end = NULL;
+                    double rx = strtod(p + 1, &end);
+                    if (!end || end >= cb) break;
+                    while (*end == ',' || *end == ' ') end++;
+                    double tx = strtod(end, &end);
+                    tmp_rx[n] = rx > 0 ? (float)rx : 0.0f;
+                    tmp_tx[n] = tx > 0 ? (float)tx : 0.0f;
+                    n++;
+                    p = end ? end : p + 1;
+                    while (p < cb && *p && *p != ']') p++;
+                    if (p < cb && *p == ']') p++;
+                }
+                if (n > 0) {
+                    int off = DETAIL_HIST_LEN - n;
+                    for (int i = 0; i < n; i++) {
+                        st->detail_rx_hist[off + i] = tmp_rx[i];
+                        st->detail_tx_hist[off + i] = tmp_tx[i];
+                    }
+                }
+            }
+        }
+    }
+    free(hbuf);
+}
+
+static void detail_resolve_target(mf_state_t *st, const char *mac, bool reset_hist) {
     st->detail_mode = 0;
     st->detail_if_cnt = 0;
     st->detail_has_prev = false;
@@ -1758,9 +1788,16 @@ static void detail_resolve_target(mf_state_t *st, const char *mac) {
     st->detail_tx_bps = 0.0f;
     if (!mac || !is_safe_mac_str(mac)) {
         st->detail_mac[0] = '\0';
+        if (reset_hist) {
+            memset(st->detail_rx_hist, 0, sizeof(st->detail_rx_hist));
+            memset(st->detail_tx_hist, 0, sizeof(st->detail_tx_hist));
+        }
         return;
     }
     str_tolower_copy(st->detail_mac, sizeof(st->detail_mac), mac);
+    if (reset_hist) {
+        detail_seed_history(st, st->detail_mac);
+    }
 
     /* 1. Try Wi-Fi stations (supports both standard MAC and Wi-Fi 7 MLO mld_addr -> link_mac) */
     const char *iwinfo = access("/usr/bin/iwinfo", X_OK) == 0 ? "/usr/bin/iwinfo" :
@@ -1864,10 +1901,22 @@ static void poll_selected_client_1s(mf_state_t *st, const char *selected_mac) {
         st->detail_live_valid = false;
         return;
     }
-    if (strcmp(st->detail_mac, selected_mac) != 0) {
-        detail_resolve_target(st, selected_mac);
+    bool newly_selected = (strcmp(st->detail_mac, selected_mac) != 0);
+    if (newly_selected) {
+        detail_resolve_target(st, selected_mac, true);
     }
-    if (st->detail_mode == 0 || st->detail_if_cnt <= 0) return;
+    if (st->detail_mode == 0 || st->detail_if_cnt <= 0) {
+        /* Fallback for shared-switch wired ports: push latest collector sample each tick */
+        if (!newly_selected) {
+            for (int i = 0; i < st->client_count; i++) {
+                if (strcmp(st->clients[i].mac, st->detail_mac) == 0) {
+                    detail_push_hist(st, st->clients[i].rx_bps, st->clients[i].tx_bps);
+                    break;
+                }
+            }
+        }
+        return;
+    }
 
     uint64_t sum_rx = 0, sum_tx = 0;
     bool ok = false;
@@ -1883,8 +1932,8 @@ static void poll_selected_client_1s(mf_state_t *st, const char *selected_mac) {
         }
         ok = (got == st->detail_if_cnt);
         if (!ok) {
-            /* Client may have roamed between 5G/2.4G -> re-resolve once */
-            detail_resolve_target(st, selected_mac);
+            /* Client may have roamed between 5G/2.4G -> re-resolve without wiping curve */
+            detail_resolve_target(st, selected_mac, false);
             return;
         }
     } else if (st->detail_mode == 2) {
@@ -1903,6 +1952,7 @@ static void poll_selected_client_1s(mf_state_t *st, const char *selected_mac) {
             st->detail_rx_bps = (float)(sum_rx - st->detail_prev_rx) / (float)dt;
             st->detail_tx_bps = (float)(sum_tx - st->detail_prev_tx) / (float)dt;
             st->detail_live_valid = true;
+            detail_push_hist(st, st->detail_rx_bps, st->detail_tx_bps);
         }
     }
     st->detail_prev_rx = sum_rx;
@@ -2466,76 +2516,59 @@ static void render_sub_client_list(const mf_state_t *st, int client_page) {
     }
 }
 
-static void draw_hourly_24h_chart(int x, int y, int w, int h,
-                                  const uint64_t *rx_h, const uint64_t *tx_h,
-                                  int cur_hour, rgb_t rx_c, rgb_t tx_c) {
-    if (cur_hour < 0) cur_hour = 0;
-    if (cur_hour > 23) cur_hour = 23;
-
+static void draw_client_live_chart(int x, int y, int w, int h,
+                                   const float *rx_h, const float *tx_h,
+                                   int n, rgb_t rx_c, rgb_t tx_c) {
+    if (n < 2) return;
     int y_top = y;
     int y_bot = y + h;
+
+    /* Compute dynamic Y-axis ceiling in Byte/s */
+    float max_v = 0.0f;
+    for (int i = 0; i < n; i++) {
+        if (rx_h[i] > max_v) max_v = rx_h[i];
+        if (tx_h[i] > max_v) max_v = tx_h[i];
+    }
+    float scale_top = max_v < 1024.0f ? 1024.0f : max_v * 1.15f;
+
+    /* Header row: Left "实时趋势", Right Y-axis ceiling (e.g. "28.4M/s") */
+    char top_lbl[16];
+    format_rate_compact(scale_top, top_lbl, sizeof(top_lbl));
+    draw_text(&font_13, x, y_top - 11, "实时趋势", RGB(139, 149, 165));
+    draw_text_right(&font_11, x + w, y_top - 11, top_lbl, RGB(126, 136, 153));
 
     /* Subtle horizontal guide lines + baseline */
     draw_hline(x, x + w, y_top, RGB(20, 24, 32), 255);
     draw_hline(x, x + w, y_top + h / 2, RGB(20, 24, 32), 255);
     draw_hline(x, x + w, y_bot, RGB(34, 40, 52), 255);
 
-    /* Subtle 0/6/12/18/24 tick marks */
-    for (int t = 0; t <= 24; t += 6) {
-        int tx = x + (t * (w - 1)) / 24;
-        draw_vline(tx, y_bot, y_bot + 3, RGB(50, 58, 72), 255);
-    }
-
-    float rx_v[25], tx_v[25], px_a[25];
-    int n_pts = 0;
-    if (cur_hour == 0) {
-        n_pts = 2;
-        px_a[0] = (float)x;
-        px_a[1] = (float)x + (float)(w - 1) / 24.0f;
-        rx_v[0] = rx_v[1] = (float)rx_h[0];
-        tx_v[0] = tx_v[1] = (float)tx_h[0];
-    } else {
-        n_pts = cur_hour + 1;
-        for (int i = 0; i < n_pts; i++) {
-            px_a[i] = (float)x + ((float)i * (float)(w - 1)) / 24.0f;
-            rx_v[i] = (float)rx_h[i];
-            tx_v[i] = (float)tx_h[i];
-        }
-    }
-
-    float max_v = 1024.0f;
-    for (int i = 0; i < n_pts; i++) {
-        if (rx_v[i] > max_v) max_v = rx_v[i];
-        if (tx_v[i] > max_v) max_v = tx_v[i];
-    }
-    max_v *= 1.12f;
-
-    float rx_y[25], tx_y[25];
-    for (int i = 0; i < n_pts; i++) {
-        float fr = clampf(rx_v[i] / max_v, 0.0f, 1.0f);
-        float ft = clampf(tx_v[i] / max_v, 0.0f, 1.0f);
+    /* Subtle 3-point smoothed curve coordinates */
+    float px_a[DETAIL_HIST_LEN], rx_y[DETAIL_HIST_LEN], tx_y[DETAIL_HIST_LEN];
+    for (int i = 0; i < n; i++) {
+        float rl = i > 0 ? rx_h[i - 1] : rx_h[i];
+        float rr = i + 1 < n ? rx_h[i + 1] : rx_h[i];
+        float tl = i > 0 ? tx_h[i - 1] : tx_h[i];
+        float tr = i + 1 < n ? tx_h[i + 1] : tx_h[i];
+        float rs = (i == n - 1) ? rx_h[i] : (0.18f * rl + 0.64f * rx_h[i] + 0.18f * rr);
+        float ts = (i == n - 1) ? tx_h[i] : (0.18f * tl + 0.64f * tx_h[i] + 0.18f * tr);
+        px_a[i] = (float)x + ((float)i * (float)(w - 1)) / (float)(n - 1);
+        float fr = clampf(rs / scale_top, 0.0f, 1.0f);
+        float ft = clampf(ts / scale_top, 0.0f, 1.0f);
         rx_y[i] = (float)(y_bot - 3) - fr * (float)(h - 7);
         tx_y[i] = (float)(y_bot - 2) - ft * (float)(h - 7);
     }
 
-    /* Soft translucent area fills under curves (1 pass per x column, zero seams) */
-    int x_end = (int)floorf(px_a[n_pts - 1]);
-    if (x_end >= x + w) x_end = x + w - 1;
+    /* Seamless 1-pass-per-column gradient area fills */
     for (int layer = 0; layer < 2; layer++) {
         const float *ys = (layer == 0) ? rx_y : tx_y;
         rgb_t col = (layer == 0) ? rx_c : tx_c;
         float top_alpha = (layer == 0) ? 0.24f : 0.16f;
-        for (int px = x; px <= x_end; px++) {
-            float sy;
-            if (cur_hour == 0) {
-                sy = ys[0];
-            } else {
-                float hf = ((float)(px - x) * 24.0f) / (float)(w - 1);
-                int hi = (int)hf;
-                if (hi >= n_pts - 1) { hi = n_pts - 2; hf = (float)(n_pts - 1); }
-                float u = clampf(hf - (float)hi, 0.0f, 1.0f);
-                sy = ys[hi] + (ys[hi + 1] - ys[hi]) * u;
-            }
+        for (int px = x; px < x + w; px++) {
+            float u = ((float)(px - x) * (float)(n - 1)) / (float)(w - 1);
+            int hi = (int)u;
+            if (hi >= n - 1) hi = n - 2;
+            float frac = clampf(u - (float)hi, 0.0f, 1.0f);
+            float sy = ys[hi] + (ys[hi + 1] - ys[hi]) * frac;
             int y_start = (int)floorf(sy);
             if (y_start < y_top) y_start = y_top;
             for (int py = y_start; py < y_bot; py++) {
@@ -2548,23 +2581,20 @@ static void draw_hourly_24h_chart(int x, int y, int w, int h,
     }
 
     /* Crisp anti-aliased curves on top */
-    for (int i = 0; i < n_pts - 1; i++) {
+    for (int i = 0; i < n - 1; i++) {
         draw_aa_segment(px_a[i], rx_y[i], px_a[i + 1], rx_y[i + 1], 1.0f, rx_c);
         draw_aa_segment(px_a[i], tx_y[i], px_a[i + 1], tx_y[i + 1], 0.85f, tx_c);
     }
 
-    /* Current-hour live endpoint dots */
-    draw_circle(px_a[n_pts - 1], tx_y[n_pts - 1], 1.8f, tx_c, 255);
-    draw_circle(px_a[n_pts - 1], rx_y[n_pts - 1], 2.2f, rx_c, 255);
+    /* Live right-edge endpoint dots */
+    draw_circle(px_a[n - 1], tx_y[n - 1], 1.8f, tx_c, 255);
+    draw_circle(px_a[n - 1], rx_y[n - 1], 2.2f, rx_c, 255);
 
-    /* X-axis 00..24 hour ticks */
+    /* Clean X-axis labels: 30s ... 现在 */
     rgb_t tick_c = RGB(110, 123, 144);
     int ly = y_bot + 15;
-    draw_text(&font_11, x, ly, "00", tick_c);
-    draw_text_center(&font_11, x + w / 4, ly, "06", tick_c);
-    draw_text_center(&font_11, x + w / 2, ly, "12", tick_c);
-    draw_text_center(&font_11, x + (3 * w) / 4, ly, "18", tick_c);
-    draw_text_right(&font_11, x + w, ly, "24", tick_c);
+    draw_text(&font_11, x, ly, "30s", tick_c);
+    draw_text_right(&font_11, x + w, ly, "现在", tick_c);
 }
 
 static void render_sub_client_detail(const mf_state_t *st, const char *selected_mac,
@@ -2637,13 +2667,10 @@ static void render_sub_client_detail(const mf_state_t *st, const char *selected_
 
     draw_hline(12, 160, 150, RGB(30, 35, 43), 255);
 
-    /* 3. Today 00-24h Dual Traffic Curve (clean right-side breathing room) */
-    int cur_hour = tm_now ? tm_now->tm_hour : 12;
-    if (cur_hour < 0) cur_hour = 0;
-    if (cur_hour > 23) cur_hour = 23;
-
-    draw_text(&font_13, 12, 169, "今日 24h", RGB(139, 149, 165));
-    draw_hourly_24h_chart(12, 180, 148, 70, c->hourly_rx, c->hourly_tx, cur_hour, col_rx, col_tx);
+    /* 3. Live 30-second Scrolling Trend Curve + Top-Right Y-Axis Scale (/s) */
+    (void)tm_now;
+    draw_client_live_chart(12, 180, 148, 70, st->detail_rx_hist, st->detail_tx_hist,
+                           DETAIL_HIST_LEN, col_rx, col_tx);
 
     /* 4. Bottom Today Split Summary: 今日 ↓ 1.10G   ↑ 150M */
     draw_hline(12, 160, 278, RGB(27, 32, 40), 255);
@@ -2855,16 +2882,24 @@ static void fill_demo_state(mf_state_t *st) {
         st->clients[i].today_tx = (uint64_t)(dcli[i].today_tx_mb * 1024.0 * 1024.0);
         st->clients[i].today_bytes = st->clients[i].today_rx + st->clients[i].today_tx;
     }
-    /* Seed realistic 00..15h hourly traffic profile for primary demo client (MB per hour) */
-    static const float demo_hr_rx[16] = {
-        12, 8, 5, 4, 6, 10, 18, 45, 92, 165, 240, 118, 64, 195, 310, 148
+    /* Seed realistic 30s live speed-test waveform for primary demo client (MB/s) */
+    static const float demo_rx_mb[DETAIL_HIST_LEN] = {
+        0.2f, 0.3f, 0.2f, 0.5f, 1.8f, 4.2f, 8.6f, 12.4f, 16.0f, 19.5f,
+        22.8f, 25.1f, 26.4f, 24.8f, 27.2f, 28.0f, 26.5f, 27.9f, 29.1f, 28.4f,
+        25.6f, 23.2f, 24.9f, 27.5f, 28.8f, 27.1f, 26.0f, 27.8f, 28.9f, 28.4f
     };
-    static const float demo_hr_tx[16] = {
-        3, 2, 1, 1, 2, 3, 6, 14, 28, 42, 68, 35, 18, 52, 84, 38
+    static const float demo_tx_mb[DETAIL_HIST_LEN] = {
+        0.1f, 0.1f, 0.1f, 0.2f, 0.4f, 0.8f, 1.4f, 2.0f, 2.5f, 3.1f,
+        3.6f, 4.0f, 4.2f, 3.9f, 4.3f, 4.5f, 4.1f, 4.4f, 4.6f, 4.3f,
+        3.8f, 3.5f, 3.9f, 4.2f, 4.4f, 4.1f, 3.9f, 4.1f, 4.3f, 4.2f
     };
-    for (int h = 0; h < 16; h++) {
-        st->clients[0].hourly_rx[h] = (uint64_t)(demo_hr_rx[h] * 1024.0f * 1024.0f);
-        st->clients[0].hourly_tx[h] = (uint64_t)(demo_hr_tx[h] * 1024.0f * 1024.0f);
+    snprintf(st->detail_mac, sizeof(st->detail_mac), "%s", st->clients[0].mac);
+    st->detail_live_valid = true;
+    st->detail_rx_bps = 28.4f * 1024.0f * 1024.0f;
+    st->detail_tx_bps = 4.2f * 1024.0f * 1024.0f;
+    for (int i = 0; i < DETAIL_HIST_LEN; i++) {
+        st->detail_rx_hist[i] = demo_rx_mb[i] * 1024.0f * 1024.0f;
+        st->detail_tx_hist[i] = demo_tx_mb[i] * 1024.0f * 1024.0f;
     }
 
     /* Seed demo 5G & 2.4G Wi-Fi QR codes */

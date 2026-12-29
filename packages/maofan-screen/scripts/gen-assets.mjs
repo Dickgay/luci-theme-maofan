@@ -19,7 +19,7 @@ const CAT_D = pathMatch[1];
 
 const ASCII = Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i)).join('');
 const SYMS = '↑↓·°—‹›';
-const CN = '实时流量上传下载今日台在线网络状态公内无有未连接检测中离线动态拨号静态无线中继蜂窝共享活跃拥塞控制加速硬件软件开启内存存储云帆月日周一二三四五六正常断开亮度息屏设备详情暂页轻点查看扫码相机或微信顶栏返回配置主峰值';
+const CN = '实时流量上传下载今日台在线网络状态公内无有未连接检测中离线动态拨号静态无线中继蜂窝共享活跃拥塞控制加速硬件软件开启内存存储云帆月日周一二三四五六正常断开亮度息屏设备详情暂页轻点查看扫码相机或微信顶栏返回配置主峰值趋势现';
 
 function uniqueSorted(str) {
   return [...new Set([...str])].sort((a, b) => a.codePointAt(0) - b.codePointAt(0));
@@ -34,7 +34,7 @@ const FONTS = [
   { name: 'font_18', size: 18, weight: 700, tabular: true, family: '"SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted('0123456789°.-') },
   { name: 'font_14', size: 14, weight: 600, tabular: true, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + SYMS + CN) },
   { name: 'font_13', size: 13, weight: 500, tabular: true, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + SYMS + CN) },
-  { name: 'font_11', size: 11, weight: 500, tabular: true, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + '↑↓·' + '上传下载有线峰值今日暂无流量') },
+  { name: 'font_11', size: 11, weight: 500, tabular: true, family: '"PingFang SC", "SF Pro Display", -apple-system, sans-serif', chars: uniqueSorted(ASCII + '↑↓·' + '上传下载有线峰值今日暂无流量现在') },
 ];
 
 // Crisp bottom action & top-right QR icons rasterized onto 4-bit AA alpha bitmaps
