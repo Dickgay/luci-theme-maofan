@@ -496,6 +496,10 @@ body > footer a:hover {
 	text-decoration: underline;
 }
 
+body > footer .mf-footer-theme {
+	white-space: nowrap;
+}
+
 /* Desktop Collapsible Mini-Rail Sidebar (68px) */
 @media (min-width: 801px) {
 	/* #73 Keep brand header and footer pinned while only the menu list scrolls, preventing Windows scrollbar shift/truncation */
@@ -2058,5 +2062,33 @@ html[data-darkmode="true"] .ifacebox .ifacebox-head[style] {
 	body[data-page="admin-system-opkg"] #maincontent .table .td.cbi-section-actions {
 		flex: 1 1 100%;
 		text-align: left;
+	}
+	/* Keep mobile footer crisp on a single centered line */
+	body > footer {
+		align-items: center;
+		text-align: center;
+	}
+	body > footer > span {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		gap: 4px;
+		max-width: 100%;
+		white-space: nowrap;
+		overflow: hidden;
+	}
+	body > footer .mf-footer-prefix,
+	body > footer .mf-footer-rev,
+	body > footer .mf-footer-lua {
+		display: none;
+	}
+	body > footer .mf-footer-dist {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	body > footer .mf-footer-sep,
+	body > footer .mf-footer-theme {
+		flex: none;
 	}
 }
