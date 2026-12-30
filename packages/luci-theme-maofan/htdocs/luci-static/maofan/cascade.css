@@ -480,7 +480,7 @@ body > footer {
 	transition: margin-left 0.18s ease;
 }
 
-body > footer > span {
+body > footer span {
 	margin-bottom: 0;
 	line-height: 1.5;
 }
