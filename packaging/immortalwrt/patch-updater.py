@@ -25,6 +25,18 @@ def edit(path, transform):
 
 
 def dashboard(text):
+    # The x86 bundle does not ship the optional V7 screen companion. Never
+    # translate its installer into an upgrade of the entire signed bundle.
+    if 'screen_only' in text:
+        text = replace(text, '\t\tvar scInstalling = false;\n\t\tvar scPollTimer = null;\n', '')
+        text = section(text, '\t\t/* One-click V7 screen', '\t\tvar scBox =')
+        text = section(text, '\t\tfunction stopScreenInstallPoll()', '\t\tfunction syncScreenControlsState()')
+        text = replace(text, '\t\t\tscInstallWrap,\n', '')
+        text = replace(text, '\t\t\tstopScreenInstallPoll();\n\t\t\tscInstalling = false;\n', '')
+        text = section(text, '\t\t\t} else if (sc && sc.supported && !sc.installed)', '\t\t\t} else {')
+        text = text.replace("\t\t\t\tscInstallWrap.style.display = 'none';\n", '')
+        if any(name in text for name in ('screen_only', 'scInstall', 'scPollTimer', 'ScreenInstall')):
+            raise SystemExit('Unexpected screen installer reference in the signed APK dashboard')
     text = replace(text, "var VERSION = '" + version.split('-')[0] + "';", f"var VERSION = '{version}';")
     text = section(text, '\tfunction normalizeUpdatePayload', '\tfunction copyText')
     text = section(text, '\tfunction selectElementText', '\tfunction createUpdateModal')
@@ -102,7 +114,8 @@ def dashboard(text):
 
 
 def overview(text):
-    text = replace(text, "params: ['use_mirror', 'target'],", "params: ['target'],")
+    params = "params: ['use_mirror', 'target', 'screen_only']," if 'screen_only' in text else "params: ['use_mirror', 'target'],"
+    text = replace(text, params, "params: ['target'],")
     text = replace(text, 'var upgradeStatus =', '''var upgradeCheck = rpc.declare({
 	object: 'maofan',
 	method: 'upgrade_check',
@@ -110,10 +123,15 @@ def overview(text):
 });
 
 var upgradeStatus =''')
-    return replace(text, "return upgradeStart(opts.use_mirror !== false, opts.target ? String(opts.target) : '');\n\t\t\t},", "return upgradeStart(opts.target ? String(opts.target) : '');\n\t\t\t},\n\t\t\tupgradeCheck: upgradeCheck,")
+    return section(text, '\t\t\t\treturn upgradeStart(', '\t\t\tupgradeStatus: function()', """\t\t\t\treturn upgradeStart(opts.target ? String(opts.target) : '');
+			},
+			upgradeCheck: upgradeCheck,
+""")
 
 
 def rpc(text):
+    text = text.replace('"upgrade_start":{"use_mirror":true,"target":"","screen_only":false}',
+                        '"upgrade_start":{"use_mirror":true,"target":""}')
     text = replace(text, '"upgrade_start":{"use_mirror":true,"target":""}', '"upgrade_check":{},"upgrade_start":{"target":""}')
     return replace(text, '   upgrade_start)', '   upgrade_check) exec /usr/libexec/maofan-upgrade.sh check ;;\n   upgrade_start)')
 

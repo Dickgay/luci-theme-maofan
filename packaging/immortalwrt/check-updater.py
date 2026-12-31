@@ -8,6 +8,17 @@ root = Path(sys.argv[1])
 firmware = sys.argv[2]
 script = '/usr/share/maofan/apk-release.uc'
 
+# The signed x86 APK has one update operation. In particular, the optional
+# upstream screen installer must never turn into a full dashboard update.
+resources = root / 'www/luci-static/resources'
+dashboard = (resources / 'maofan/dashboard.js').read_text()
+overview = (resources / 'view/maofan/overview.js').read_text()
+assert dashboard.count('api.upgradeStart(') == 1 and 'api.upgradeCheck()' in dashboard
+assert "params: ['target']," in overview and 'upgradeCheck: upgradeCheck' in overview
+assert all(name not in dashboard + overview for name in ('screen_only', 'use_mirror'))
+methods = json.loads(subprocess.check_output(['chroot', root, '/usr/libexec/rpcd/maofan', 'list']))
+assert methods['upgrade_start'] == {'target': ''} and methods['upgrade_check'] == {}
+
 
 def release(version, target=firmware, **overrides):
     return {
